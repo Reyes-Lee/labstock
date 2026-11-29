@@ -44,7 +44,7 @@ def test_TC04_入庫自動編號且第二批接續(inv, taq):
 
 
 def test_TC05_入庫輸入錯誤會被拒絕(inv, taq):
-    with pytest.raises(InventoryError, match="至少為 1"):
+    with pytest.raises(InventoryError, match="至少要入庫 1"):
         inv.stock_in(taq, 0, 50, "2027-12-31")
     with pytest.raises(InventoryError, match="日期格式"):
         inv.stock_in(taq, 1, 50, "2027/12/31")
@@ -212,14 +212,20 @@ def test_TC23_不能重複撤銷或撤銷非領用紀錄(inv, taq):
     assert inv.total_stock(taq) == 150
 
 
-def test_TC24_包裝單位與舊資料相容(tmp_path, inv):
-    rid = inv.add_reagent("50 mL 離心管", "支", 50, container="包")
-    assert inv.get_reagent(rid).container == "包"
-    # 模擬舊版資料（沒有包裝單位欄位）→ 讀取時自動補「瓶」
-    p = tmp_path / "data" / "reagents.csv"
-    df = pd.read_csv(p, encoding="utf-8-sig").drop(columns=["container"])
-    df.to_csv(p, index=False, encoding="utf-8-sig")
+def test_TC24_包裝單位在入庫時指定且與舊資料相容(tmp_path, inv):
+    rid = inv.add_reagent("50 mL 離心管", "支", 50)
+    inv.stock_in(rid, 2, 25, "2030-12-31", container="包")
+    assert inv.get_reagent(rid).container == "包"           # 記住上一次的包裝，下次預設帶入
+    inv.stock_in(rid, 1, 25, "2030-12-31")                  # 沒指定 → 沿用「包」
+    assert list(inv.bottles_of(rid).container) == ["包", "包", "包"]
+    assert inv.history(rid, 1).iloc[0].note == "1 包 × 每包 25 支，序號 #3～#3"
+    # 模擬舊版資料（品項與包裝都沒有包裝單位欄位）→ 讀取時自動補「瓶」
+    for table in ["reagents", "bottles"]:
+        p = tmp_path / "data" / f"{table}.csv"
+        df = pd.read_csv(p, encoding="utf-8-sig").drop(columns=["container"])
+        df.to_csv(p, index=False, encoding="utf-8-sig")
     assert inv.get_reagent(rid).container == "瓶"
+    assert set(inv.bottles_of(rid).container) == {"瓶"}
 
 
 def test_TC25_一百五十種試劑仍可在一秒內完成查詢與領用(inv):
@@ -232,3 +238,34 @@ def test_TC25_一百五十種試劑仍可在一秒內完成查詢與領用(inv):
     inv.use("R150", 10)
     inv.low_stock()
     assert time.perf_counter() - start < 1.0
+
+
+# ---------- 組員試用回饋後的修改 ----------
+def test_TC26_分裝容量不同時顯示各容量的數量(inv):
+    rid = inv.add_reagent("ddH2O", "mL", 30)
+    inv.stock_in(rid, 10, 10, "2027-11-27", container="管")
+    inv.stock_in(rid, 5, 20, "2027-11-27", container="管")
+    r = inv.summary().iloc[0]
+    assert (r.total_text, r.safety_text, r.packages) == ("200 mL", "30 mL", "15 管")
+    assert r.package_detail == "10 mL 裝 10 管、20 mL 裝 5 管"
+    inv.stock_in(rid, 1, 500, "2027-11-27", container="瓶")   # 同一品項也可以有不同包裝
+    assert inv.summary().iloc[0].packages == "15 管、1 瓶"
+
+
+def test_TC27_已刪除品項的領用紀錄不能撤銷也不列出(inv, taq):
+    inv.use(taq, 10)
+    log_id = inv.recent_uses(1).iloc[0].log_id
+    inv.deactivate_reagent(taq)
+    assert inv.recent_uses().empty
+    with pytest.raises(InventoryError, match="已經被刪除"):
+        inv.undo_use(log_id)
+
+
+def test_TC28_紀錄的數量與備註都有單位(inv, taq):
+    inv.use(taq, 10)
+    h = inv.history(taq, 3)
+    assert list(h.qty_text) == ["10 μL", "150 μL", ""]      # 領用、入庫、新增品項（沒有數量）
+    assert h.note[1] == "3 瓶 × 每瓶 50 μL，序號 #1～#3"
+    assert inv.recent_uses(1).iloc[0].qty_text == "10 μL"
+    from labstock.search import stats
+    assert "在庫包裝數" not in stats(inv)                     # 不同包裝相加沒有意義，總覽不再顯示

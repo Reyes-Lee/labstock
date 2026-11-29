@@ -43,7 +43,7 @@ STOCK_IN = [
     ("R005", 1, 100, "2028-05-31", "2026-07-01"),
     ("R006", 2, 500, "2026-12-15", "2026-10-01"),
     ("R007", 1, 50, "2026-11-20", "2025-09-01"),   # 這瓶已過期，用來示範過期判斷
-    ("R007", 2, 50, "2027-08-31", "2026-08-01"),
+    ("R007", 4, 25, "2027-08-31", "2026-08-01"),   # 另一批分裝成較小的管：示範不同容量並存
     ("R008", 2, 100, "2026-12-20", "2026-09-20"),
     ("R009", 2, 2500, "2029-03-31", "2026-05-05"),
     ("R010", 1, 100, "2029-12-31", "2026-04-01"),
@@ -70,10 +70,12 @@ def main() -> None:
     if OUT.exists():
         shutil.rmtree(OUT)
     inv = Inventory(Storage(OUT), today=TODAY)
+    containers = {}
     for name, unit, safety, loc, cat, vendor, container in REAGENTS:
-        inv.add_reagent(name, unit, safety, loc, cat, vendor, user="示範管理者", container=container)
-    for rid, n, q, exp, rec in STOCK_IN:
-        inv.stock_in(rid, n, q, exp, user="示範管理者", received_date=rec)
+        rid = inv.add_reagent(name, unit, safety, loc, cat, vendor, user="示範管理者")
+        containers[rid] = container
+    for rid, n, q, exp, rec in STOCK_IN:  # 包裝單位在入庫時指定
+        inv.stock_in(rid, n, q, exp, user="示範管理者", received_date=rec, container=containers[rid])
     for rid, total, user in USAGE:
         consume(inv, rid, total, user)
     shutil.rmtree(OUT / "backup", ignore_errors=True)

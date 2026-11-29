@@ -13,6 +13,7 @@ import argparse
 import io
 import shutil
 import sys
+import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import streamlit as st
 
 from labstock import __version__
 from labstock.config import DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, SAMPLE_DATA_DIR, load_email_settings
-from labstock.export import HEADERS
+from labstock.export import report_frame
 from labstock.inventory import CONTAINERS, Inventory, InventoryError, parse_date
 from labstock.notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from labstock.search import SORT_KEYS, search, sort_summary, stats, stock_figure
@@ -51,9 +52,21 @@ DATA_DIR, FIXED_TODAY = setup(tuple(sys.argv[1:]))
 inv = Inventory(Storage(DATA_DIR), FIXED_TODAY or date.today())
 notifier = Notifier(load_email_settings(), DATA_DIR / "outbox")
 
-SUMMARY_COLS = {"reagent_id": "編號", "name": "試劑名稱", "total": "可用量", "unit": "單位",
-                "safety_stock": "安全量", "bottles": "包裝數", "container": "包裝單位",
+# 數量一律和單位寫在同一格（例如「318 mL」），安全量也標單位（組員試用回饋）
+SUMMARY_COLS = {"reagent_id": "編號", "name": "試劑名稱", "total_text": "可用量", "safety_text": "安全量",
+                "packages": "在庫包裝", "package_detail": "包裝明細",
                 "nearest_expiry": "最近效期", "location": "存放位置", "flag": "狀態"}
+LOG_COLS = {"time": "時間", "user": "操作者", "action": "動作", "qty_text": "數量", "note": "備註"}
+
+
+WRAP_COLS = {"試劑名稱", "備註", "存放位置"}
+TABLE_CSS = """<style>
+.ls-wrap {overflow-x:auto; margin-bottom:1rem}
+.ls-table {border-collapse:collapse; width:100%; font-size:0.95rem}
+.ls-table th {background:#F7F8FA; color:#555; font-weight:500; text-align:left;
+              padding:6px 10px; border-bottom:1px solid #DDD; white-space:nowrap}
+.ls-table td {padding:6px 10px; border-bottom:1px solid #EEE; white-space:nowrap; vertical-align:top}
+</style>"""
 
 
 def show_table(df: pd.DataFrame, cols: dict[str, str], flag_col: str | None = None):
@@ -71,8 +84,19 @@ def show_table(df: pd.DataFrame, cols: dict[str, str], flag_col: str | None = No
         return [""] * len(row)
 
     fmt = {c: (lambda v: f"{v:g}") for c in view.columns if pd.api.types.is_float_dtype(view[c])}
-    st.dataframe(view.style.apply(color, axis=1).format(fmt),
-                 hide_index=True, use_container_width=True)
+    # 自己產生 HTML 表格：數量、日期等短欄位不換行，名稱、明細、備註等長文字自動換行，
+    # 整張表不會把字截斷（組員回饋：字被遮住）
+    tid = f"t{uuid.uuid4().hex[:8]}"  # 每張表自己的 class，換行設定不會影響同頁其他表格
+    css = ""
+    for i, c in enumerate(view.columns):
+        if c == "包裝明細":  # 只在「、」之間換行，不把「500 mL 裝 2 瓶」拆開
+            view[c] = view[c].str.replace(" ", "\u00a0").str.replace("、", "、 ")
+            css += f".{tid} td:nth-child({i + 1}){{white-space:normal;word-break:keep-all;min-width:9em}}"
+        elif c in WRAP_COLS:
+            css += f".{tid} td:nth-child({i + 1}){{white-space:normal;min-width:8em}}"
+    styler = (view.style.apply(color, axis=1).format(fmt).hide(axis="index")
+              .set_table_attributes(f'class="ls-table {tid}"'))
+    st.markdown(f"<style>{css}</style><div class='ls-wrap'>{styler.to_html()}</div>", unsafe_allow_html=True)
 
 
 def describe(result: str) -> str:
@@ -127,6 +151,7 @@ if "daily_checked" not in st.session_state:
     if results:
         st.toast("今日第一次開啟，已自動寄出每日提醒：" + "、".join(f"{a}（{describe(b)}）" for a, b in results))
 
+st.markdown(TABLE_CSS, unsafe_allow_html=True)
 user = st.session_state.get("user", "").strip()
 low, exp = inv.low_stock(), inv.expiring()
 show_flash()
@@ -139,7 +164,7 @@ if page == "總覽":
     stt = stats(inv)
     c = st.columns(5)
     c[0].metric("品項數", stt["品項數"])
-    c[1].metric("在庫包裝數", stt["在庫包裝數"])
+    c[1].metric("正常", stt["正常品項"])
     c[2].metric("低庫存", stt["低庫存品項"])
     c[3].metric("缺貨", stt["缺貨品項"])
     c[4].metric("30 天內到期", stt["30 天內到期（含已過期）件數"])
@@ -149,13 +174,17 @@ if page == "總覽":
         st.pyplot(stock_figure(inv), use_container_width=True)
     with right:
         st.subheader("需要注意")
-        show_table(low, {"name": "試劑名稱", "total": "可用量", "unit": "單位", "safety_stock": "安全量",
-                         "flag": "狀態"}, "flag")
+        show_table(low, {"name": "試劑名稱", "total_text": "可用量", "safety_text": "安全量",
+                         "packages": "在庫包裝", "flag": "狀態"}, "flag")
         if len(exp):
             e = exp.assign(note=["已過期" if d < 0 else "即將到期" for d in exp.days_left],
                            no=["#" + str(int(n)) for n in exp.bottle_no])
             show_table(e, {"name": "試劑名稱", "no": "序號", "expiry_date": "效期", "days_left": "剩餘天數",
                            "note": "備註"}, "note")
+    st.subheader("全部品項")
+    show_table(inv.summary(), {"name": "試劑名稱", "total_text": "可用量", "safety_text": "安全量",
+                               "packages": "在庫包裝", "package_detail": "包裝明細",
+                               "location": "存放位置", "flag": "狀態"}, "flag")
 
 elif page == "查詢":
     st.header("查詢／搜尋試劑")
@@ -167,46 +196,43 @@ elif page == "查詢":
     show_table(found, SUMMARY_COLS, "flag")
     if not found.empty:
         rid = st.selectbox("查看明細", found.reagent_id, format_func=lambda r: f"{r}｜{found.set_index('reagent_id').loc[r, 'name']}")
-        c1, c2 = st.columns(2)
-        with c1:
-            st.subheader("各包裝（依先進先出排序）")
-            bt = inv.bottles_of(rid)
-            bt = bt.assign(no=["#" + str(n) for n in bt.bottle_no],
-                           note=["已過期" if d < 0 else ("即將到期" if d <= EXPIRY_WARNING_DAYS else "") for d in bt.days_left])
-            show_table(bt, {"no": "序號", "remaining_qty": "剩量", "received_date": "入庫日",
-                            "expiry_date": "效期", "days_left": "剩餘天數", "note": "備註"}, "note")
-        with c2:
-            st.subheader("最近紀錄")
-            show_table(inv.history(rid, 8), {"time": "時間", "user": "操作者", "action": "動作",
-                                              "qty": "數量", "note": "備註"})
+        st.subheader("各包裝（依先進先出排序）")
+        bt = inv.bottles_of(rid)
+        bt = bt.assign(no=["#" + str(n) for n in bt.bottle_no],
+                       note=["已過期" if d < 0 else ("即將到期" if d <= EXPIRY_WARNING_DAYS else "") for d in bt.days_left])
+        show_table(bt, {"no": "序號", "container": "包裝", "size_text": "原始容量", "remaining_text": "剩量",
+                        "expiry_date": "效期", "days_left": "剩餘天數", "note": "備註"}, "note")
+        st.subheader("最近紀錄")
+        show_table(inv.history(rid, 8), LOG_COLS)
 
 elif page == "領用":
     st.header("領用試劑（扣量）")
     r = reagent_picker("要領用的試劑", "use_pick")
     if r is not None:
-        c = r.container
         bt = inv.bottles_of(r.reagent_id)
         pick = inv.suggest_bottle(r.reagent_id)
         if bt.empty:
-            st.warning(f"目前沒有在庫的{c}，請先入庫。")
+            st.warning("目前沒有在庫的包裝，請先入庫。")
         elif pick is None:
-            st.error(f"所有在庫的{c}都已過期，請確認是否還能使用並處理過期試劑。")
+            st.error("所有在庫的包裝都已過期，請確認是否還能使用並處理過期試劑。")
         else:
-            st.info(f"▶ 建議使用 **#{pick.bottle_no}**（最早到期且未過期，效期 {pick.expiry_date}，剩 {pick.remaining_qty:g} {r.unit}）")
-            usable = bt[bt.days_left >= 0]
+            c = pick.container
+            st.info(f"▶ 建議使用 **#{pick.bottle_no}**（{c}，最早到期且未過期，效期 {pick.expiry_date}，剩 {pick.remaining_text}）")
+            usable = bt[bt.days_left >= 0].set_index("bottle_no")
             with st.form("use_form"):
-                no = st.selectbox(f"使用哪一{c}", list(usable.bottle_no),
-                                  format_func=lambda n: f"#{n}（剩 {usable.set_index('bottle_no').loc[n, 'remaining_qty']:g} {r.unit}，效期 {usable.set_index('bottle_no').loc[n, 'expiry_date']}）")
+                no = st.selectbox("使用哪一個包裝（序號）", list(usable.index),
+                                  format_func=lambda n: f"#{n}（{usable.loc[n, 'container']}，剩 {usable.loc[n, 'remaining_text']}，效期 {usable.loc[n, 'expiry_date']}）")
                 qty = st.number_input(f"使用量（{r.unit}）", min_value=0.0, step=1.0, format="%g")
-                all_used = st.checkbox(f"這{c}已整{c}用完（忽略上面的使用量）")
+                all_used = st.checkbox("這個包裝已整個用完（忽略上面的使用量）")
                 ok = st.form_submit_button("登錄領用", type="primary")
             if ok and not need_user():
-                bid = usable[usable.bottle_no == no].iloc[0].bottle_id
+                bid = usable.loc[no, "bottle_id"]
                 try:
                     res = inv.use_up(r.reagent_id, bid, user) if all_used else inv.use(r.reagent_id, qty, user, bid)
+                    c = res.container
                     flash("success", f"已登錄：{res.name} #{res.bottle_no} 使用 {res.used:g} {res.unit}，此{c}剩 "
                           f"{res.bottle_remaining:g} {res.unit}；可用總量 {res.total_before:g} → {res.total_after:g} "
-                          f"{res.unit}（安全量 {res.safety_stock:g}）")
+                          f"{res.unit}（安全量 {res.safety_stock:g} {res.unit}）")
                     if res.crossed_below_safety:
                         l2 = inv.low_stock()
                         result = notifier.send(*low_stock_message(l2[l2.reagent_id == r.reagent_id], inv.today))
@@ -222,11 +248,11 @@ elif page == "撤銷領用":
     recent = inv.recent_uses(15, user if only_me and user else None)
     recent = recent.assign(no=["#" + str(int(n)) for n in recent.bottle_no]) if len(recent) else recent
     show_table(recent, {"log_id": "紀錄編號", "time": "時間", "user": "操作者", "name": "試劑名稱",
-                        "no": "序號", "qty": "用量", "unit": "單位"})
+                        "no": "序號", "qty_text": "用量"})
     if len(recent):
         with st.form("undo_form"):
             lid = st.selectbox("要撤銷的紀錄", recent.log_id, format_func=lambda l: (
-                lambda x: f"{l}｜{x['time']} {x['user']} {x['name']} {x['no']} 用 {x['qty']:g} {x['unit']}")(
+                lambda x: f"{l}｜{x['time']} {x['user']} {x['name']} {x['no']} 用 {x['qty_text']}")(
                 recent.set_index('log_id').loc[l]))
             sure = st.checkbox("我確定要撤銷這筆紀錄")
             ok = st.form_submit_button("撤銷", type="primary")
@@ -237,7 +263,7 @@ elif page == "撤銷領用":
                 try:
                     res = inv.undo_use(lid, user)
                     flash("success", f"已撤銷 {res.log_id}：{res.name} #{res.bottle_no} 加回 {res.qty:g} {res.unit}，"
-                          f"現在剩 {res.bottle_remaining:g}；可用總量 {res.total_after:g} {res.unit}")
+                          f"此{res.container}現在剩 {res.bottle_remaining:g} {res.unit}；可用總量 {res.total_after:g} {res.unit}")
                     st.rerun()
                 except InventoryError as e:
                     st.error(str(e))
@@ -246,7 +272,11 @@ elif page == "入庫":
     st.header("入庫（新貨分裝）")
     r = reagent_picker("入庫的試劑", "in_pick")
     if r is not None:
-        c = r.container
+        last = inv.get_reagent(r.reagent_id).container
+        c = st.selectbox("這批分裝成什麼包裝", CONTAINERS, index=CONTAINERS.index(last) if last in CONTAINERS else 0,
+                         key=f"in_container_{r.reagent_id}", help="預設帶入這個品項上一次入庫的包裝")
+        st.caption("同一批貨分裝成不同容量時（例如 10 管 × 10 mL、5 管 × 20 mL），請分兩次入庫；"
+                   "查詢頁會顯示各容量各有幾個。")
         with st.form("in_form"):
             a, b, d = st.columns(3)
             n = a.number_input(f"這次分裝幾{c}", min_value=1, max_value=200, value=1, step=1)
@@ -255,9 +285,9 @@ elif page == "入庫":
             ok = st.form_submit_button("確認入庫", type="primary")
         if ok and not need_user():
             try:
-                ids = inv.stock_in(r.reagent_id, n, q, exp_d.isoformat(), user)
+                ids = inv.stock_in(r.reagent_id, n, q, exp_d.isoformat(), user, container=c)
                 nos = [i.split("-")[1].lstrip("0") for i in ids]
-                flash("success", f"已入庫 {len(ids)} {c}「{r['name']}」，自動編號 #{nos[0]}～#{nos[-1]}，"
+                flash("success", f"已入庫 {len(ids)} {c} × 每{c} {q:g} {r.unit}「{r['name']}」，自動編號 #{nos[0]}～#{nos[-1]}，"
                       f"請在每{c}上標上對應號碼。可用總量：{inv.total_stock(r.reagent_id):g} {r.unit}")
                 st.rerun()
             except InventoryError as e:
@@ -269,19 +299,19 @@ elif page == "品項管理":
                     label_visibility="collapsed")
     if mode == "新增品項":
         with st.form("add_form"):
-            a, b, c3 = st.columns(3)
+            a, b = st.columns(2)
             name = a.text_input("試劑名稱 *")
-            unit = b.text_input("單位 *", placeholder="mL、g、支、μL")
-            container = c3.selectbox("包裝單位", CONTAINERS)
+            unit = b.text_input("單位 *（數量、安全量都用這個單位）", placeholder="mL、g、支、μL")
             a, b, c3 = st.columns(3)
-            safety = a.number_input("安全庫存量 *（低於此數量就提醒）", min_value=0.0, step=1.0, format="%g")
+            safety = a.number_input("安全庫存量 *（單位同上；低於此數量就提醒）", min_value=0.0, step=1.0, format="%g")
             loc = b.text_input("存放位置", placeholder="-20°C 冰箱 A 層")
             cat = c3.text_input("類別", placeholder="酵素、耗材…")
             vendor = st.text_input("廠商")
+            st.caption("包裝單位（瓶、管、盒…）在「入庫」時依每批實際分裝方式選擇。")
             ok = st.form_submit_button("新增", type="primary")
         if ok and not need_user():
             try:
-                rid = inv.add_reagent(name, unit, safety, loc, cat, vendor, user, container)
+                rid = inv.add_reagent(name, unit, safety, loc, cat, vendor, user)
                 flash("success", f"已新增 {rid}「{name}」，可到「入庫」登錄第一批。")
                 st.rerun()
             except InventoryError as e:
@@ -292,21 +322,20 @@ elif page == "品項管理":
             with st.form("edit_form"):
                 a, b, c3 = st.columns(3)
                 v_name = a.text_input("名稱", r["name"])
-                v_safety = b.number_input("安全庫存量", min_value=0.0, value=float(r.safety_stock), step=1.0, format="%g")
+                v_safety = b.number_input(f"安全庫存量（{r.unit}）", min_value=0.0, value=float(r.safety_stock), step=1.0, format="%g")
                 v_loc = c3.text_input("存放位置", r.location)
-                a, b, c3 = st.columns(3)
-                v_cont = a.selectbox("包裝單位", CONTAINERS, index=CONTAINERS.index(r.container) if r.container in CONTAINERS else 0)
-                v_unit = b.text_input("單位（有庫存時不能改）", r.unit)
-                v_cat = c3.text_input("類別", r.category)
+                a, b = st.columns(2)
+                v_unit = a.text_input("單位（有庫存時不能改）", r.unit)
+                v_cat = b.text_input("類別", r.category)
                 v_vendor = st.text_input("廠商", r.vendor)
                 ok = st.form_submit_button("儲存修改", type="primary")
             if ok and not need_user():
                 try:
                     diff = inv.edit_reagent(r.reagent_id, user, name=v_name, safety_stock=v_safety, location=v_loc,
-                                            container=v_cont, unit=v_unit, category=v_cat, vendor=v_vendor)
+                                            unit=v_unit, category=v_cat, vendor=v_vendor)
                     from labstock.inventory import EDITABLE
                     flash("success", "已修改：" + "；".join(
-                        f"{EDITABLE[k]} {a:g} → {b:g}" if k == "safety_stock" else f"{EDITABLE[k]} {a} → {b}"
+                        f"{EDITABLE[k]} {a:g} → {b:g} {r.unit}" if k == "safety_stock" else f"{EDITABLE[k]} {a} → {b}"
                         for k, (a, b) in diff.items()))
                     st.rerun()
                 except InventoryError as e:
@@ -324,13 +353,13 @@ elif page == "品項管理":
 elif page == "提醒清單":
     st.header("低庫存與到期清單")
     st.subheader(f"低於安全庫存（{len(low)} 項）")
-    show_table(low, {"reagent_id": "編號", "name": "試劑名稱", "total": "可用量", "unit": "單位",
-                     "safety_stock": "安全量", "location": "存放位置", "flag": "狀態"}, "flag")
+    show_table(low, {"reagent_id": "編號", "name": "試劑名稱", "total_text": "可用量", "safety_text": "安全量",
+                     "packages": "在庫包裝", "location": "存放位置", "flag": "狀態"}, "flag")
     st.subheader(f"{EXPIRY_WARNING_DAYS} 天內到期或已過期（{len(exp)} 件）")
     if len(exp):
         e = exp.assign(no=["#" + str(int(n)) for n in exp.bottle_no],
                        note=["已過期" if d < 0 else "即將到期" for d in exp.days_left])
-        show_table(e, {"name": "試劑名稱", "no": "序號", "remaining_qty": "剩量", "unit": "單位",
+        show_table(e, {"name": "試劑名稱", "no": "序號", "remaining_text": "剩量",
                        "expiry_date": "效期", "days_left": "剩餘天數", "note": "備註"}, "note")
     else:
         st.info("沒有資料")
@@ -348,7 +377,7 @@ elif page == "統計與匯出":
     st.pyplot(fig, use_container_width=True)
     png = io.BytesIO()
     fig.savefig(png, dpi=150)
-    report = inv.summary().rename(columns=HEADERS).to_csv(index=False).encode("utf-8-sig")
+    report = report_frame(inv).to_csv(index=False).encode("utf-8-sig")
     a, b = st.columns(2)
     a.download_button("下載庫存報表（CSV，Excel 可開）", report, f"庫存報表_{inv.today:%Y%m%d}.csv", "text/csv")
     b.download_button("下載庫存圖表（PNG）", png.getvalue(), f"庫存圖表_{inv.today:%Y%m%d}.png", "image/png")

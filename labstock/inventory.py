@@ -19,7 +19,8 @@ from .storage import Storage
 IN_STOCK = "在庫"
 EMPTY = "用完"
 CONTAINERS = ["瓶", "管", "盒", "包", "罐", "箱", "袋", "支"]
-EDITABLE = {"name": "名稱", "unit": "單位", "container": "包裝單位", "safety_stock": "安全庫存量",
+# 包裝單位不在品項資料裡修改：每次入庫時再選這批分裝成什麼（組員試用回饋後的修改）
+EDITABLE = {"name": "名稱", "unit": "單位", "safety_stock": "安全庫存量",
             "location": "存放位置", "category": "類別", "vendor": "廠商"}
 
 _LOCK = threading.RLock()
@@ -51,6 +52,7 @@ class UseResult:
     total_after: float
     safety_stock: float
     crossed_below_safety: bool  # 這次領用讓總量「剛好跌破」安全量 → 要寄提醒
+    container: str = "瓶"
 
 
 @dataclass
@@ -63,6 +65,26 @@ class UndoResult:
     qty: float
     bottle_remaining: float
     total_after: float
+    container: str = "瓶"
+
+
+def q(value: float, unit: str) -> str:
+    """數量加上單位，例如 q(30, "mL") → "30 mL"。"""
+    return f"{value:g} {unit}".strip()
+
+
+def package_text(b: pd.DataFrame) -> tuple[str, str]:
+    """把一種試劑的在庫包裝整理成兩段文字：
+    ("15 管", "10 mL 裝 10 管、20 mL 裝 5 管")。b 需含 container、initial_qty 欄位與 unit 欄位。
+    分裝容量不同時也看得出各是多少（組員試用回饋）。"""
+    if b.empty:
+        return "0", ""
+    count = b.groupby("container", sort=False).size()
+    total = "、".join(f"{n} {c}" for c, n in count.items())
+    unit = b.unit.iloc[0]
+    size = b.groupby(["initial_qty", "container"], sort=True).size()
+    detail = "、".join(f"{q(v, unit)} 裝 {n} {c}" for (v, c), n in size.items())
+    return total, detail
 
 
 def parse_date(text: str) -> date:
@@ -80,13 +102,19 @@ class Inventory:
     # ---------- 共用 ----------
     def _tables(self):
         s = self.storage
-        return s.load("reagents"), s.load("bottles"), s.load("usage_log")
+        reagents, bottles = s.load("reagents"), s.load("bottles")
+        blank = bottles.container.str.strip() == ""
+        if blank.any():  # 舊資料的包裝沒有記包裝單位 → 沿用品項的預設包裝單位
+            default = reagents.set_index("reagent_id").container
+            bottles.loc[blank, "container"] = bottles.loc[blank, "reagent_id"].map(default).fillna("瓶")
+        return reagents, bottles, s.load("usage_log")
 
     def _log(self, log: pd.DataFrame, user: str, action: str, reagent_id: str,
              bottle_id: str = "", qty: float = 0, note: str = "") -> pd.DataFrame:
+        now = datetime.now()  # 示範時用 --today 指定日期，紀錄的日期也跟著用那一天
         row = {
             "log_id": f"L{len(log) + 1:05d}",
-            "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "time": f"{self.today.isoformat()} {now:%H:%M}",
             "user": user or "未填", "action": action, "reagent_id": reagent_id,
             "bottle_id": bottle_id, "qty": qty, "note": note,
         }
@@ -180,25 +208,30 @@ class Inventory:
     # ---------- F2 分裝入庫與瓶號 ----------
     @locked
     def stock_in(self, reagent_id: str, n_bottles: int, qty_per_bottle: float,
-                 expiry_date: str, user: str = "", received_date: str | None = None) -> list[str]:
-        c = self.get_reagent(reagent_id)["container"]
+                 expiry_date: str, user: str = "", received_date: str | None = None,
+                 container: str | None = None) -> list[str]:
+        """入庫一批：這批分裝成 n_bottles 個 container，每個 qty_per_bottle。
+        container 沒給時沿用這個品項上一次入庫的包裝單位。"""
+        reagent = self.get_reagent(reagent_id)
+        c = (container or "").strip() or reagent["container"]
+        unit = reagent["unit"]
         try:
             n_bottles = int(n_bottles)
             qty_per_bottle = float(qty_per_bottle)
         except (TypeError, ValueError):
-            raise InventoryError("瓶數與每瓶容量必須是數字")
+            raise InventoryError(f"數量與每{c}容量必須是數字")
         if n_bottles < 1:
-            raise InventoryError("瓶數至少為 1")
+            raise InventoryError(f"至少要入庫 1 {c}")
         if n_bottles > 200:
-            raise InventoryError("一次入庫最多 200 瓶，請確認是否輸入錯誤")
+            raise InventoryError(f"一次入庫最多 200 {c}，請確認是否輸入錯誤")
         if qty_per_bottle <= 0:
-            raise InventoryError("每瓶容量必須大於 0")
+            raise InventoryError(f"每{c}容量必須大於 0")
         exp = parse_date(expiry_date)
         rec = parse_date(received_date) if received_date else self.today
         if exp < rec:
             raise InventoryError("效期早於入庫日期，請確認效期是否輸入錯誤")
 
-        _, bottles, log = self._tables()
+        reagents, bottles, log = self._tables()
         mine = bottles[bottles.reagent_id == reagent_id]
         start = int(mine.bottle_no.max()) + 1 if not mine.empty else 1  # 瓶號接續編號
         rows, ids = [], []
@@ -206,25 +239,32 @@ class Inventory:
             no = start + i
             bid = f"{reagent_id}-{no:03d}"
             ids.append(bid)
-            rows.append({"bottle_id": bid, "reagent_id": reagent_id, "bottle_no": no,
+            rows.append({"bottle_id": bid, "reagent_id": reagent_id, "bottle_no": no, "container": c,
                          "initial_qty": qty_per_bottle, "remaining_qty": qty_per_bottle,
                          "received_date": rec.isoformat(), "expiry_date": exp.isoformat(),
                          "status": IN_STOCK})
         bottles = pd.concat([bottles, pd.DataFrame(rows)], ignore_index=True)
         self.storage.save("bottles", bottles)
+        if reagent["container"] != c:  # 記住這次的包裝單位，下次入庫預設帶入
+            reagents.loc[reagents.reagent_id == reagent_id, "container"] = c
+            self.storage.save("reagents", reagents)
         log = self._log(log, user, "入庫", reagent_id, qty=n_bottles * qty_per_bottle,
-                        note=f"{n_bottles} {c} × {qty_per_bottle:g}，序號 #{start}～#{start + n_bottles - 1}")
+                        note=f"{n_bottles} {c} × 每{c} {q(qty_per_bottle, unit)}，序號 #{start}～#{start + n_bottles - 1}")
         self.storage.save("usage_log", log)
         return ids
 
     # ---------- 查詢與先進先出 ----------
     def bottles_of(self, reagent_id: str, include_empty: bool = False) -> pd.DataFrame:
         """依先進先出排序：效期早的在前；效期相同時入庫早、瓶號小的在前。"""
-        b = self.storage.load("bottles")
+        _, b, _ = self._tables()
         b = b[b.reagent_id == reagent_id]
         if not include_empty:
             b = b[(b.status == IN_STOCK) & (b.remaining_qty > 0)]
-        b = b.assign(days_left=[(parse_date(d) - self.today).days for d in b.expiry_date])
+        unit = self.storage.load("reagents").set_index("reagent_id").unit.get(reagent_id, "")
+        b = b.assign(days_left=[(parse_date(d) - self.today).days for d in b.expiry_date],
+                     unit=unit,
+                     size_text=[q(v, unit) for v in b.initial_qty],
+                     remaining_text=[q(v, unit) for v in b.remaining_qty])
         return b.sort_values(["expiry_date", "received_date", "bottle_no"]).reset_index(drop=True)
 
     def suggest_bottle(self, reagent_id: str) -> pd.Series | None:
@@ -254,7 +294,7 @@ class Inventory:
         if bottle_id is None:
             pick = self.suggest_bottle(reagent_id)
             if pick is None:
-                raise InventoryError(f"「{reagent['name']}」沒有可用（未過期且有剩量）的{reagent['container']}，請先入庫")
+                raise InventoryError(f"「{reagent['name']}」沒有可用（未過期且有剩量）的包裝，請先入庫")
             bottle_id = pick.bottle_id
 
         reagents, bottles, log = self._tables()
@@ -265,8 +305,8 @@ class Inventory:
         if bottles.at[i, "status"] != IN_STOCK or bottles.at[i, "remaining_qty"] <= 0:
             raise InventoryError(f"{bottle_id} 已經用完")
         remaining = float(bottles.at[i, "remaining_qty"])
+        c = bottles.at[i, "container"]
         if qty > remaining + 1e-9:
-            c = reagent["container"]
             raise InventoryError(
                 f"使用量 {qty:g} {reagent['unit']} 大於此{c}剩量 {remaining:g} {reagent['unit']}，"
                 f"請先用完此{c}再開下一{c}，或分兩次登錄")
@@ -283,7 +323,7 @@ class Inventory:
         safety = float(reagent["safety_stock"])
         return UseResult(reagent_id, reagent["name"], reagent["unit"], bottle_id,
                          int(bottles.at[i, "bottle_no"]), qty, new_remaining, before, after, safety,
-                         crossed_below_safety=(before >= safety > after))
+                         crossed_below_safety=(before >= safety > after), container=c)
 
     def use_up(self, reagent_id: str, bottle_id: str, user: str = "") -> UseResult:
         """整瓶用完（瓶子空了直接標記）。"""
@@ -298,13 +338,15 @@ class Inventory:
         """最近的領用紀錄（已撤銷的不列出），最新的在最上面。"""
         reagents, bottles, log = self._tables()
         undone = set(log[log.action == "撤銷領用"].note.str.extract(r"^撤銷 (L\d+)")[0].dropna())
-        u = log[(log.action == "領用") & ~log.log_id.isin(undone)]
+        active = set(reagents[reagents.active].reagent_id)  # 已刪除品項的紀錄不能撤銷，也不列出
+        u = log[(log.action == "領用") & ~log.log_id.isin(undone) & log.reagent_id.isin(active)]
         if user:
             u = u[u.user == user]
         u = u.tail(limit).iloc[::-1].copy()
         names = reagents.set_index("reagent_id")
         u["name"] = u.reagent_id.map(names["name"])
         u["unit"] = u.reagent_id.map(names["unit"])
+        u["qty_text"] = [q(a, b) for a, b in zip(u.qty, u.unit)]
         u["bottle_no"] = u.bottle_id.map(bottles.set_index("bottle_id").bottle_no)
         return u.reset_index(drop=True)
 
@@ -319,6 +361,8 @@ class Inventory:
             raise InventoryError(f"{rec.log_id} 是「{rec.action}」紀錄，只能撤銷領用")
         if (log[log.action == "撤銷領用"].note.str.startswith(f"撤銷 {rec.log_id}")).any():
             raise InventoryError(f"{rec.log_id} 已經撤銷過了")
+        if not reagents[(reagents.reagent_id == rec.reagent_id) & reagents.active].shape[0]:
+            raise InventoryError(f"{rec.log_id} 的試劑已經被刪除，不能撤銷")
         reagent = self.get_reagent(rec.reagent_id)
         idx = bottles.index[bottles.bottle_id == rec.bottle_id]
         if len(idx) == 0:
@@ -327,12 +371,12 @@ class Inventory:
         bottles.at[i, "remaining_qty"] = round(float(bottles.at[i, "remaining_qty"]) + float(rec.qty), 6)
         bottles.at[i, "status"] = IN_STOCK
         self.storage.save("bottles", bottles)
-        note = f"撤銷 {rec.log_id}（{rec.time} {rec.user} 領用 {rec.qty:g}）"
+        note = f"撤銷 {rec.log_id}（{rec.time} {rec.user} 領用 {q(rec.qty, reagent['unit'])}）"
         self.storage.save("usage_log", self._log(log, user, "撤銷領用", rec.reagent_id, rec.bottle_id,
                                                   float(rec.qty), note))
         return UndoResult(rec.log_id, rec.reagent_id, reagent["name"], reagent["unit"],
                           int(bottles.at[i, "bottle_no"]), float(rec.qty), float(bottles.at[i, "remaining_qty"]),
-                          self.total_stock(rec.reagent_id, bottles))
+                          self.total_stock(rec.reagent_id, bottles), container=bottles.at[i, "container"])
 
     # ---------- 彙總（供查詢、提醒、統計使用） ----------
     def summary(self) -> pd.DataFrame:
@@ -351,13 +395,17 @@ class Inventory:
             else:
                 flag = "正常"
             if any(parse_date(d) < self.today for d in b.expiry_date):
-                flag += "・有過期瓶"
+                flag += "・有過期"
+            packages, detail = package_text(b.assign(unit=r.unit))
             rows.append({"reagent_id": r.reagent_id, "name": r["name"], "category": r.category,
-                         "unit": r.unit, "container": r.container, "location": r.location, "vendor": r.vendor,
+                         "unit": r.unit, "location": r.location, "vendor": r.vendor,
                          "total": total, "safety_stock": float(r.safety_stock), "bottles": len(b),
+                         "total_text": q(total, r.unit), "safety_text": q(float(r.safety_stock), r.unit),
+                         "packages": packages, "package_detail": detail,
                          "nearest_expiry": nearest, "last_received": last_in, "flag": flag})
-        cols = ["reagent_id", "name", "category", "unit", "container", "location", "vendor", "total",
-                "safety_stock", "bottles", "nearest_expiry", "last_received", "flag"]
+        cols = ["reagent_id", "name", "category", "unit", "location", "vendor", "total",
+                "safety_stock", "bottles", "total_text", "safety_text", "packages", "package_detail",
+                "nearest_expiry", "last_received", "flag"]
         return pd.DataFrame(rows, columns=cols)
 
     def low_stock(self) -> pd.DataFrame:
@@ -369,20 +417,25 @@ class Inventory:
         reagents, bottles, _ = self._tables()
         b = bottles[(bottles.status == IN_STOCK) & (bottles.remaining_qty > 0)].copy()
         if b.empty:
-            return b.assign(days_left=[], name=[], unit=[])
+            return b.assign(days_left=[], name=[], unit=[], remaining_text=[])
         b["days_left"] = [(parse_date(d) - self.today).days for d in b.expiry_date]
         b = b[b.days_left <= days]
         active = reagents[reagents.active].set_index("reagent_id")
         b = b[b.reagent_id.isin(active.index)]
         b["name"] = b.reagent_id.map(active["name"])
         b["unit"] = b.reagent_id.map(active["unit"])
+        b["remaining_text"] = [q(v, u) for v, u in zip(b.remaining_qty, b.unit)]
         return b.sort_values("days_left").reset_index(drop=True)
 
     def history(self, reagent_id: str | None = None, limit: int = 10) -> pd.DataFrame:
-        log = self.storage.load("usage_log")
+        reagents, _, log = self._tables()
         if reagent_id:
             log = log[log.reagent_id == reagent_id]
-        return log.tail(limit).iloc[::-1].reset_index(drop=True)
+        log = log.tail(limit).iloc[::-1].reset_index(drop=True)
+        unit = log.reagent_id.map(reagents.set_index("reagent_id").unit).fillna("")
+        # 數量加上單位；新增／編輯／刪除品項沒有數量，留白
+        log["qty_text"] = [q(a, u) if a else "" for a, u in zip(log.qty, unit)]
+        return log
 
     def expiry_cutoff(self, days: int = EXPIRY_WARNING_DAYS) -> date:
         return self.today + timedelta(days=days)

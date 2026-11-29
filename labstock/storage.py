@@ -2,7 +2,7 @@
 
 資料表：
 - reagents.csv   試劑品項（名稱、單位、位置、安全庫存量…）
-- bottles.csv    每一瓶／每一包裝（瓶號、剩量、入庫日、效期…）
+- bottles.csv    每一個包裝（序號、包裝單位、原始量、剩量、入庫日、效期…）
 - usage_log.csv  操作紀錄（誰、何時、做了什麼、用量）
 
 CSV 以 UTF-8-BOM（utf-8-sig）儲存，Excel 可直接開啟不會亂碼。
@@ -19,7 +19,7 @@ from .config import BACKUP_KEEP
 TABLES: dict[str, list[str]] = {
     "reagents": ["reagent_id", "name", "category", "unit", "container", "location",
                  "safety_stock", "vendor", "active", "created_at"],
-    "bottles": ["bottle_id", "reagent_id", "bottle_no", "initial_qty", "remaining_qty",
+    "bottles": ["bottle_id", "reagent_id", "bottle_no", "container", "initial_qty", "remaining_qty",
                 "received_date", "expiry_date", "status"],
     "usage_log": ["log_id", "time", "user", "action", "reagent_id", "bottle_id", "qty", "note"],
 }
@@ -62,6 +62,7 @@ class Storage:
                 df[c] = df[c].astype(str)
         if table == "reagents":  # 舊資料沒有包裝單位欄位時預設為「瓶」
             df.loc[df["container"].str.strip() == "", "container"] = "瓶"
+        # bottles 的包裝單位若是空白（舊資料），由 Inventory 依品項補上
         return df
 
     def save(self, table: str, df: pd.DataFrame) -> None:

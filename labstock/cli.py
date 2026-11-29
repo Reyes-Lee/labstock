@@ -13,7 +13,7 @@ import pandas as pd
 from . import __version__
 from .config import BASE_DIR, DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, SAMPLE_DATA_DIR, load_email_settings
 from .export import export_bottles, export_report
-from .inventory import Inventory, InventoryError, parse_date
+from .inventory import CONTAINERS, Inventory, InventoryError, parse_date
 from .notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from .search import SORT_KEYS, plot_stock, search, sort_summary, stats
 from .storage import Storage
@@ -72,9 +72,9 @@ def _fmt(v) -> str:
     return str(v)
 
 
-SUMMARY_COLS = {"reagent_id": "編號", "name": "試劑名稱", "total": "可用量", "unit": "單位",
-                "safety_stock": "安全量", "bottles": "包裝數", "nearest_expiry": "最近效期",
-                "location": "存放位置", "flag": "狀態"}
+SUMMARY_COLS = {"reagent_id": "編號", "name": "試劑名稱", "total_text": "可用量", "safety_text": "安全量",
+                "packages": "在庫包裝", "nearest_expiry": "最近效期", "location": "存放位置", "flag": "狀態"}
+LOG_COLS = {"time": "時間", "user": "操作者", "action": "動作", "qty_text": "數量", "note": "備註"}
 
 
 # ---------- 各功能畫面 ----------
@@ -105,7 +105,7 @@ class App:
         b = b.assign(no=["#" + str(n) for n in b.bottle_no],
                      note=["已過期！" if d < 0 else ("即將到期" if d <= EXPIRY_WARNING_DAYS else "")
                            for d in b.days_left])
-        print(table(b, {"no": "序號", "remaining_qty": "剩量", "received_date": "入庫日",
+        print(table(b, {"no": "序號", "container": "包裝", "size_text": "原始容量", "remaining_text": "剩量",
                         "expiry_date": "效期", "days_left": "剩餘天數", "note": "備註"}))
         return b
 
@@ -123,11 +123,12 @@ class App:
             print(table(sort_summary(found, key), SUMMARY_COLS))
         rid = ask("輸入編號查看每個包裝的明細與紀錄（Enter 返回）：").upper()
         if rid in set(found.reagent_id):
+            r = found[found.reagent_id == rid].iloc[0]
+            print(f"\n  包裝明細：{r.package_detail or '（目前沒有在庫包裝）'}")
             print("\n  【各包裝（依先進先出排序）】")
             self.show_bottles(rid)
             print("\n  【最近紀錄】")
-            print(table(self.inv.history(rid, 5), {"time": "時間", "user": "操作者", "action": "動作",
-                                                    "bottle_id": "包裝", "qty": "數量", "note": "備註"}))
+            print(table(self.inv.history(rid, 5), LOG_COLS))
 
     # 2 領用
     def use(self):
@@ -137,14 +138,14 @@ class App:
         rid = r.reagent_id
         b = self.show_bottles(rid)
         if b.empty:
-            print(f"  目前沒有在庫的{r.container}，請先入庫。")
+            print("  目前沒有在庫的包裝，請先入庫。")
             return
         pick = self.inv.suggest_bottle(rid)
         if pick is None:
-            print(f"  所有在庫的{r.container}都已過期，請確認是否還能使用並處理過期試劑。")
+            print("  所有在庫的包裝都已過期，請確認是否還能使用並處理過期試劑。")
             return
-        print(f"\n  ▶ 建議使用 #{pick.bottle_no}（最早到期且未過期，效期 {pick.expiry_date}）")
-        c = r.container
+        c = pick.container
+        print(f"\n  ▶ 建議使用 #{pick.bottle_no}（{c}，最早到期且未過期，效期 {pick.expiry_date}）")
         choice = ask(f"使用量（{r.unit}；輸入 a＝此{c}整{c}用完；輸入 #序號 可改用其他{c}）：")
         bottle_id = pick.bottle_id
         if choice.startswith("#"):
@@ -154,6 +155,7 @@ class App:
                 print("  沒有這個序號。")
                 return
             bottle_id = hit.iloc[0].bottle_id
+            c = hit.iloc[0].container
             choice = ask(f"使用量（{r.unit}；a＝整{c}用完）：")
         if choice.lower() == "a":
             res = self.inv.use_up(rid, bottle_id, self.user)
@@ -162,7 +164,7 @@ class App:
         print(f"\n  ✔ 已登錄：{res.name} #{res.bottle_no} 使用 {res.used:g} {res.unit}，"
               f"此{c}剩 {res.bottle_remaining:g} {res.unit}")
         print(f"  ✔ 可用總量：{res.total_before:g} → {res.total_after:g} {res.unit}"
-              f"（安全量 {res.safety_stock:g}）")
+              f"（安全量 {res.safety_stock:g} {res.unit}）")
         if res.crossed_below_safety:
             print("  ⚠ 已低於安全庫存量，自動寄出補貨提醒……")
             low = self.inv.low_stock()
@@ -174,33 +176,32 @@ class App:
         r = self.pick_reagent()
         if r is None:
             return
-        c = r.container
+        self._stock_in(r.reagent_id, r["name"], r.unit)
+
+    def _stock_in(self, rid: str, name: str, unit: str):
+        last = self.inv.get_reagent(rid).container
+        c = ask(f"這批分裝成什麼包裝（{'／'.join(CONTAINERS)}；直接 Enter＝{last}）：") or last
         n = ask(f"這次分裝幾{c}：")
-        q = ask(f"每{c}容量（{r.unit}）：")
+        q = ask(f"每{c}容量（{unit}）：")
         exp = ask("效期（YYYY-MM-DD）：")
-        ids = self.inv.stock_in(r.reagent_id, n, q, exp, self.user)
+        ids = self.inv.stock_in(rid, n, q, exp, self.user, container=c)
         nos = [i.split("-")[1].lstrip("0") for i in ids]
-        print(f"\n  ✔ 已入庫 {len(ids)} {c}「{r['name']}」，自動編號 #{nos[0]}～#{nos[-1]}，"
+        print(f"\n  ✔ 已入庫 {len(ids)} {c} × 每{c} {float(q):g} {unit}「{name}」，自動編號 #{nos[0]}～#{nos[-1]}，"
               f"請在每{c}上標上對應號碼。")
-        print(f"  ✔ 可用總量：{self.inv.total_stock(r.reagent_id):g} {r.unit}")
+        print(f"  ✔ 可用總量：{self.inv.total_stock(rid):g} {unit}")
 
     # 4 新增
     def add(self):
         name = ask("試劑名稱：")
-        unit = ask("單位（mL、g、支、管…）：")
-        container = ask("包裝單位（瓶／管／盒／包／罐…，直接 Enter＝瓶）：") or "瓶"
-        safety = ask("安全庫存量（低於此數量就提醒）：")
+        unit = ask("單位（mL、g、支…；數量與安全量都用這個單位）：")
+        safety = ask(f"安全庫存量（單位 {unit}；低於此數量就提醒）：")
         loc = ask("存放位置（例如 -20°C 冰箱 A 層）：")
         cat = ask("類別（可空白）：")
         vendor = ask("廠商（可空白）：")
-        rid = self.inv.add_reagent(name, unit, safety, loc, cat, vendor, self.user, container)
+        rid = self.inv.add_reagent(name, unit, safety, loc, cat, vendor, self.user)
         print(f"  ✔ 已新增 {rid}「{name}」。")
         if ask("要現在入庫嗎？(y/n)：").lower() == "y":
-            n = ask(f"這次分裝幾{container}：")
-            q = ask(f"每{container}容量（{unit}）：")
-            exp = ask("效期（YYYY-MM-DD）：")
-            ids = self.inv.stock_in(rid, n, q, exp, self.user)
-            print(f"  ✔ 已入庫 {len(ids)} {container}，編號 #1～#{len(ids)}。")
+            self._stock_in(rid, name, unit)
 
     # 5 刪除
     def remove(self):
@@ -219,7 +220,7 @@ class App:
         print("\n  【最近的領用紀錄】（最新在上；已撤銷的不顯示）")
         r = recent.assign(no=["#" + str(int(n)) if str(n) != "nan" else "" for n in recent.bottle_no])
         print(table(r, {"log_id": "紀錄編號", "time": "時間", "user": "操作者", "name": "試劑名稱",
-                        "no": "序號", "qty": "用量", "unit": "單位"}))
+                        "no": "序號", "qty_text": "用量"}))
         if recent.empty:
             return
         log_id = ask("輸入要撤銷的紀錄編號（例如 L00012，Enter 取消）：").upper()
@@ -231,7 +232,7 @@ class App:
             return
         res = self.inv.undo_use(log_id, self.user)
         print(f"  ✔ 已撤銷 {res.log_id}：{res.name} #{res.bottle_no} 加回 {res.qty:g} {res.unit}，"
-              f"現在剩 {res.bottle_remaining:g} {res.unit}；可用總量 {res.total_after:g} {res.unit}")
+              f"此{res.container}現在剩 {res.bottle_remaining:g} {res.unit}；可用總量 {res.total_after:g} {res.unit}")
 
     # 10 編輯品項
     def edit(self):
@@ -240,24 +241,25 @@ class App:
             return
         print("  每一項直接 Enter＝不修改。")
         changes = {}
-        for key, label in [("name", "名稱"), ("safety_stock", "安全庫存量"), ("location", "存放位置"),
-                           ("container", "包裝單位"), ("unit", "單位"), ("category", "類別"), ("vendor", "廠商")]:
+        for key, label in [("name", "名稱"), ("safety_stock", f"安全庫存量（{r.unit}）"), ("location", "存放位置"),
+                           ("unit", "單位"), ("category", "類別"), ("vendor", "廠商")]:
             cur = f"{r[key]:g}" if key == "safety_stock" else r[key]
             changes[key] = ask(f"{label}［目前：{cur or '（空白）'}］：")
         diff = self.inv.edit_reagent(r.reagent_id, self.user, **changes)
         for k, (a, b) in diff.items():
-            print(f"  ✔ {k_label(k)}：{_fmt(a)} → {_fmt(b)}")
+            u = f" {r.unit}" if k == "safety_stock" else ""
+            print(f"  ✔ {k_label(k)}：{_fmt(a)} → {_fmt(b)}{u}")
 
     # 6 提醒清單
     def alerts(self, interactive: bool = True):
         low, exp = self.inv.low_stock(), self.inv.expiring()
         print(f"\n  【低於安全庫存】{len(low)} 項")
-        print(table(low, {"reagent_id": "編號", "name": "試劑名稱", "total": "可用量", "unit": "單位",
-                          "safety_stock": "安全量", "location": "存放位置", "flag": "狀態"}))
+        print(table(low, {"reagent_id": "編號", "name": "試劑名稱", "total_text": "可用量", "safety_text": "安全量",
+                          "packages": "在庫包裝", "location": "存放位置", "flag": "狀態"}))
         print(f"\n  【{EXPIRY_WARNING_DAYS} 天內到期或已過期】{len(exp)} 件")
         e = exp.assign(no=["#" + str(n) for n in exp.bottle_no],
                        note=["已過期" if d < 0 else "" for d in exp.days_left]) if len(exp) else exp
-        print(table(e, {"name": "試劑名稱", "no": "序號", "remaining_qty": "剩量", "unit": "單位",
+        print(table(e, {"name": "試劑名稱", "no": "序號", "remaining_text": "剩量",
                         "expiry_date": "效期", "days_left": "剩餘天數", "note": "備註"}))
         if interactive and (len(low) or len(exp)) and ask("\n要寄出提醒信嗎？(y/n)：").lower() == "y":
             self.send_alerts(low, exp)

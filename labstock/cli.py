@@ -13,7 +13,7 @@ import pandas as pd
 from . import __version__
 from .config import BASE_DIR, DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, SAMPLE_DATA_DIR, load_email_settings
 from .export import export_bottles, export_report
-from .inventory import CONTAINERS, Inventory, InventoryError, parse_date
+from .inventory import CONTAINERS, Inventory, InventoryError, can_stock_whole, parse_date
 from .notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from .search import SORT_KEYS, plot_stock, search, sort_summary, stats
 from .storage import Storage
@@ -180,14 +180,30 @@ class App:
 
     def _stock_in(self, rid: str, name: str, unit: str):
         last = self.inv.get_reagent(rid).container
-        c = ask(f"這批分裝成什麼包裝（{'／'.join(CONTAINERS)}；直接 Enter＝{last}）：") or last
-        n = ask(f"這次分裝幾{c}：")
-        q = ask(f"每{c}容量（{unit}）：")
-        exp = ask("效期（YYYY-MM-DD）：")
-        ids = self.inv.stock_in(rid, n, q, exp, self.user, container=c)
+        whole = False
+        if can_stock_whole(unit):  # 單位是支、盒這類個數：可以整件入庫（第二次試用回饋）
+            first = self.inv.bottles_of(rid, include_empty=True).empty
+            default = "1" if (first or last == unit) else "2"
+            way = ask(f"入庫方式  1 整件入庫（現成、不用分裝，每一{unit}一個）  2 分裝入庫"
+                      f"（直接 Enter＝{default}）：") or default
+            whole = way == "1"
+        if whole:
+            n = ask(f"這次入庫幾{unit}：")
+            exp = ask("效期（YYYY-MM-DD）：")
+            ids = self.inv.stock_in_whole(rid, n, exp, self.user)
+            what, c = f"{len(ids)} {unit}「{name}」（整件入庫）", unit
+        else:
+            choices = [x for x in CONTAINERS if x != unit]
+            default = last if last in choices else choices[0]
+            c = ask(f"這批分裝成什麼包裝（{'／'.join(choices)}；直接 Enter＝{default}）：") or default
+            n = ask(f"這次分裝幾{c}：")
+            q = ask(f"每{c}裝多少 {unit}：")
+            exp = ask("效期（YYYY-MM-DD）：")
+            ids = self.inv.stock_in(rid, n, q, exp, self.user, container=c)
+            what = f"{len(ids)} {c} × 每{c} {float(q):g} {unit}「{name}」"
         nos = [i.split("-")[1].lstrip("0") for i in ids]
-        print(f"\n  ✔ 已入庫 {len(ids)} {c} × 每{c} {float(q):g} {unit}「{name}」，自動編號 #{nos[0]}～#{nos[-1]}，"
-              f"請在每{c}上標上對應號碼。")
+        nos = f"#{nos[0]}" if len(nos) == 1 else f"#{nos[0]}～#{nos[-1]}"
+        print(f"\n  ✔ 已入庫 {what}，自動編號 {nos}，請在每{c}上標上對應號碼。")
         print(f"  ✔ 可用總量：{self.inv.total_stock(rid):g} {unit}")
 
     # 4 新增
@@ -233,6 +249,26 @@ class App:
         res = self.inv.undo_use(log_id, self.user)
         print(f"  ✔ 已撤銷 {res.log_id}：{res.name} #{res.bottle_no} 加回 {res.qty:g} {res.unit}，"
               f"此{res.container}現在剩 {res.bottle_remaining:g} {res.unit}；可用總量 {res.total_after:g} {res.unit}")
+
+    # 11 撤銷入庫（第二次試用回饋：入庫數量輸錯時要能改）
+    def undo_stock_in(self):
+        recent = self.inv.recent_stock_ins(10)
+        print("\n  【最近的入庫紀錄】（最新在上；已撤銷的不顯示）")
+        print(table(recent, {"log_id": "紀錄編號", "time": "時間", "user": "操作者", "name": "試劑名稱",
+                             "note": "入庫內容", "undo_text": "可否撤銷"}))
+        if recent.empty:
+            return
+        log_id = ask("輸入要撤銷的紀錄編號（例如 L00012，Enter 取消）：").upper()
+        if not log_id:
+            print("  已取消。")
+            return
+        if ask(f"確定撤銷 {log_id}？這批包裝會從庫存移除 (y/n)：").lower() != "y":
+            print("  已取消。")
+            return
+        res = self.inv.undo_stock_in(log_id, self.user)
+        nos = f"#{res.first_no}" if res.first_no == res.last_no else f"#{res.first_no}～#{res.last_no}"
+        print(f"  ✔ 已撤銷 {res.log_id}：「{res.name}」移除 {res.removed} {res.container}（{nos}{'' if res.container == res.unit else f'，共 {res.qty:g} {res.unit}'}）；"
+              f"可用總量 {res.total_after:g} {res.unit}。請用選單 3 重新入庫正確的數量。")
 
     # 10 編輯品項
     def edit(self):
@@ -310,10 +346,10 @@ MENU = """
 {line}
  1. 查詢／搜尋試劑            6. 低庫存與到期清單／寄提醒
  2. 領用試劑（扣量）          7. 庫存統計與圖表
- 3. 入庫（新貨分裝）          8. 匯出庫存報表（CSV）
+ 3. 入庫（整件或分裝）        8. 匯出庫存報表（CSV）
  4. 新增試劑品項              9. 撤銷領用紀錄
  5. 刪除試劑品項             10. 編輯試劑品項
- 0. 離開
+ 0. 離開                     11. 撤銷入庫紀錄
 {line}"""
 
 
@@ -345,7 +381,8 @@ def main(argv: list[str] | None = None) -> None:
     app.daily_check(data_dir / "notify_state.txt")
 
     actions = {"1": app.query, "2": app.use, "3": app.stock_in, "4": app.add, "5": app.remove,
-               "6": app.alerts, "7": app.report_stats, "8": app.export, "9": app.undo, "10": app.edit}
+               "6": app.alerts, "7": app.report_stats, "8": app.export, "9": app.undo, "10": app.edit,
+               "11": app.undo_stock_in}
     while True:
         print(MENU.format(line=LINE, user=user, today=today))
         try:
@@ -357,7 +394,7 @@ def main(argv: list[str] | None = None) -> None:
             break
         fn = actions.get(choice)
         if fn is None:
-            print("  請輸入 0～10。")
+            print("  請輸入 0～11。")
             continue
         try:
             fn()

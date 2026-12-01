@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import io
 import shutil
 import sys
@@ -23,7 +24,7 @@ import streamlit as st
 from labstock import __version__
 from labstock.config import DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, SAMPLE_DATA_DIR, load_email_settings
 from labstock.export import report_frame
-from labstock.inventory import CONTAINERS, Inventory, InventoryError, parse_date
+from labstock.inventory import CONTAINERS, Inventory, InventoryError, can_stock_whole, parse_date
 from labstock.notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from labstock.search import SORT_KEYS, search, sort_summary, stats, stock_figure
 from labstock.storage import Storage
@@ -60,12 +61,14 @@ LOG_COLS = {"time": "時間", "user": "操作者", "action": "動作", "qty_text
 
 
 WRAP_COLS = {"試劑名稱", "備註", "存放位置"}
+PHRASE_COLS = {"包裝明細": "、", "入庫內容": "，", "可否撤銷": "："}
 TABLE_CSS = """<style>
 .ls-wrap {overflow-x:auto; margin-bottom:1rem}
 .ls-table {border-collapse:collapse; width:100%; font-size:0.95rem}
 .ls-table th {background:#F7F8FA; color:#555; font-weight:500; text-align:left;
               padding:6px 10px; border-bottom:1px solid #DDD; white-space:nowrap}
 .ls-table td {padding:6px 10px; border-bottom:1px solid #EEE; white-space:nowrap; vertical-align:top}
+.ls-table .nb {white-space:nowrap}
 </style>"""
 
 
@@ -89,9 +92,11 @@ def show_table(df: pd.DataFrame, cols: dict[str, str], flag_col: str | None = No
     tid = f"t{uuid.uuid4().hex[:8]}"  # 每張表自己的 class，換行設定不會影響同頁其他表格
     css = ""
     for i, c in enumerate(view.columns):
-        if c == "包裝明細":  # 只在「、」之間換行，不把「500 mL 裝 2 瓶」拆開
-            view[c] = view[c].str.replace(" ", "\u00a0").str.replace("、", "、 ")
-            css += f".{tid} td:nth-child({i + 1}){{white-space:normal;word-break:keep-all;min-width:9em}}"
+        if c in PHRASE_COLS:  # 只在「、」「，」之後換行，不把「500 mL 裝 2 瓶」「序號 #1～#2」拆開
+            sep = PHRASE_COLS[c]
+            view[c] = [sep.join(f"<span class='nb'>{html.escape(x)}</span>" for x in str(v).split(sep))
+                       for v in view[c]]
+            css += f".{tid} td:nth-child({i + 1}){{white-space:normal;min-width:9em}}"
         elif c in WRAP_COLS:
             css += f".{tid} td:nth-child({i + 1}){{white-space:normal;min-width:8em}}"
     styler = (view.style.apply(color, axis=1).format(fmt).hide(axis="index")
@@ -243,7 +248,7 @@ elif page == "領用":
 
 elif page == "撤銷領用":
     st.header("撤銷領用紀錄")
-    st.caption("登錄錯誤時使用：用量會加回原本的包裝，並留下一筆「撤銷領用」紀錄。")
+    st.caption("登錄錯誤時使用：用量會加回原本的包裝，並留下一筆「撤銷領用」紀錄。入庫輸入錯誤請到「入庫」頁下方撤銷。")
     only_me = st.checkbox("只看我的紀錄", value=False)
     recent = inv.recent_uses(15, user if only_me and user else None)
     recent = recent.assign(no=["#" + str(int(n)) for n in recent.bottle_no]) if len(recent) else recent
@@ -269,29 +274,86 @@ elif page == "撤銷領用":
                     st.error(str(e))
 
 elif page == "入庫":
-    st.header("入庫（新貨分裝）")
+    st.header("入庫")
     r = reagent_picker("入庫的試劑", "in_pick")
     if r is not None:
         last = inv.get_reagent(r.reagent_id).container
-        c = st.selectbox("這批分裝成什麼包裝", CONTAINERS, index=CONTAINERS.index(last) if last in CONTAINERS else 0,
-                         key=f"in_container_{r.reagent_id}", help="預設帶入這個品項上一次入庫的包裝")
-        st.caption("同一批貨分裝成不同容量時（例如 10 管 × 10 mL、5 管 × 20 mL），請分兩次入庫；"
-                   "查詢頁會顯示各容量各有幾個。")
-        with st.form("in_form"):
-            a, b, d = st.columns(3)
-            n = a.number_input(f"這次分裝幾{c}", min_value=1, max_value=200, value=1, step=1)
-            q = b.number_input(f"每{c}容量（{r.unit}）", min_value=0.0, step=1.0, format="%g")
-            exp_d = d.date_input("效期", value=inv.today + timedelta(days=365))
-            ok = st.form_submit_button("確認入庫", type="primary")
+        # 兩種入庫方式（第二次試用回饋）：現成不用分裝的（10 支細菌、1 盒 KIT）直接以個數入庫；
+        # 要分裝的（Q水分成 10 mL 一管）填每個包裝裝多少
+        WHOLE, SPLIT = "整件入庫（現成、不用分裝）", "分裝入庫（每個包裝裝固定的量）"
+        if can_stock_whole(r.unit):
+            first_time = inv.bottles_of(r.reagent_id, include_empty=True).empty
+            way = st.radio("入庫方式", [WHOLE, SPLIT], horizontal=True, key=f"in_way_{r.reagent_id}",
+                           index=0 if (first_time or last == r.unit) else 1)
+        else:
+            way = SPLIT
+        if way == WHOLE:
+            st.caption(f"買來就直接放的東西，例如 10 支細菌、1 盒 KIT：每一{r.unit}就是一個包裝，各自編號。")
+            with st.form("in_whole_form"):
+                a, d = st.columns(2)
+                n = a.number_input(f"這次入庫幾{r.unit}", min_value=1, max_value=200, value=1, step=1)
+                exp_d = d.date_input("效期", value=inv.today + timedelta(days=365))
+                ok = st.form_submit_button("確認入庫", type="primary")
+            if ok and not need_user():
+                try:
+                    ids = inv.stock_in_whole(r.reagent_id, n, exp_d.isoformat(), user)
+                    nos = [i.split("-")[1].lstrip("0") for i in ids]
+                    flash("success", f"已入庫 {len(ids)} {r.unit}「{r['name']}」（整件入庫），自動編號 "
+                          f"{'#' + nos[0] if len(nos) == 1 else f'#{nos[0]}～#{nos[-1]}'}，請在每{r.unit}上標上對應號碼。"
+                          f"可用總量：{inv.total_stock(r.reagent_id):g} {r.unit}")
+                    st.rerun()
+                except InventoryError as e:
+                    st.error(str(e))
+        else:
+            choices = [x for x in CONTAINERS if x != r.unit]  # 包裝單位和數量單位相同時就是整件入庫
+            c = st.selectbox("這批分裝成什麼包裝", choices, index=choices.index(last) if last in choices else 0,
+                             key=f"in_container_{r.reagent_id}", help="預設帶入這個品項上一次入庫的包裝")
+            st.caption("同一批貨分裝成不同容量時（例如 10 管 × 10 mL、5 管 × 20 mL），請分兩次入庫；"
+                       "查詢頁會顯示各容量各有幾個。")
+            with st.form("in_form"):
+                a, b, d = st.columns(3)
+                n = a.number_input(f"這次分裝幾{c}", min_value=1, max_value=200, value=1, step=1)
+                q = b.number_input(f"每{c}裝多少 {r.unit}", min_value=0.0, step=1.0, format="%g")
+                exp_d = d.date_input("效期", value=inv.today + timedelta(days=365))
+                ok = st.form_submit_button("確認入庫", type="primary")
+            if ok and not need_user():
+                try:
+                    ids = inv.stock_in(r.reagent_id, n, q, exp_d.isoformat(), user, container=c)
+                    nos = [i.split("-")[1].lstrip("0") for i in ids]
+                    flash("success", f"已入庫 {len(ids)} {c} × 每{c} {q:g} {r.unit}「{r['name']}」，自動編號 "
+                          f"{'#' + nos[0] if len(nos) == 1 else f'#{nos[0]}～#{nos[-1]}'}，請在每{c}上標上對應號碼。"
+                          f"可用總量：{inv.total_stock(r.reagent_id):g} {r.unit}")
+                    st.rerun()
+                except InventoryError as e:
+                    st.error(str(e))
+
+    # 入庫輸入錯誤時撤銷整批（第二次試用回饋：輸錯容量只能全部重來）
+    st.divider()
+    st.subheader("入庫輸入錯誤？撤銷入庫")
+    st.caption("整批包裝會從庫存移除並留下「撤銷入庫」紀錄，再用上面的表單重新入庫即可（序號會沿用，標籤不用重貼）。"
+               "已經有人領用的批次不能撤銷。")
+    ins = inv.recent_stock_ins(10)
+    show_table(ins, {"log_id": "紀錄編號", "time": "時間", "user": "操作者", "name": "試劑名稱",
+                     "note": "入庫內容", "undo_text": "可否撤銷"})
+    ok_ins = ins[ins.can_undo] if len(ins) else ins
+    if len(ok_ins):
+        with st.form("undo_in_form"):
+            lid = st.selectbox("要撤銷的入庫紀錄", ok_ins.log_id, format_func=lambda l: (
+                lambda x: f"{l}｜{x['time']} {x['user']} {x['name']} {x['note']}")(ok_ins.set_index("log_id").loc[l]))
+            sure = st.checkbox("我確定要撤銷這批入庫")
+            ok = st.form_submit_button("撤銷入庫")
         if ok and not need_user():
-            try:
-                ids = inv.stock_in(r.reagent_id, n, q, exp_d.isoformat(), user, container=c)
-                nos = [i.split("-")[1].lstrip("0") for i in ids]
-                flash("success", f"已入庫 {len(ids)} {c} × 每{c} {q:g} {r.unit}「{r['name']}」，自動編號 #{nos[0]}～#{nos[-1]}，"
-                      f"請在每{c}上標上對應號碼。可用總量：{inv.total_stock(r.reagent_id):g} {r.unit}")
-                st.rerun()
-            except InventoryError as e:
-                st.error(str(e))
+            if not sure:
+                st.warning("請先勾選確認。")
+            else:
+                try:
+                    res = inv.undo_stock_in(lid, user)
+                    nos = f"#{res.first_no}" if res.first_no == res.last_no else f"#{res.first_no}～#{res.last_no}"
+                    flash("success", f"已撤銷 {res.log_id}：「{res.name}」移除 {res.removed} {res.container}（{nos}"
+                          f"{'' if res.container == res.unit else f'，共 {res.qty:g} {res.unit}'}）；可用總量 {res.total_after:g} {res.unit}。請重新入庫正確的數量。")
+                    st.rerun()
+                except InventoryError as e:
+                    st.error(str(e))
 
 elif page == "品項管理":
     st.header("品項管理")
@@ -307,7 +369,8 @@ elif page == "品項管理":
             loc = b.text_input("存放位置", placeholder="-20°C 冰箱 A 層")
             cat = c3.text_input("類別", placeholder="酵素、耗材…")
             vendor = st.text_input("廠商")
-            st.caption("包裝單位（瓶、管、盒…）在「入庫」時依每批實際分裝方式選擇。")
+            st.caption("包裝單位（瓶、管、盒…）在「入庫」時依每批實際情況選擇；"
+                       "單位是支、盒這類個數的，入庫時也可以選「整件入庫」（不用分裝）。")
             ok = st.form_submit_button("新增", type="primary")
         if ok and not need_user():
             try:

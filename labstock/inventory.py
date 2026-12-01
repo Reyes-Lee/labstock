@@ -19,6 +19,8 @@ from .storage import Storage
 IN_STOCK = "在庫"
 EMPTY = "用完"
 CONTAINERS = ["瓶", "管", "盒", "包", "罐", "箱", "袋", "支"]
+# 容量／重量單位：這些單位只能「分裝」入庫；其他單位（支、盒、片…）也可以「整件入庫」
+MEASURE_UNITS = {"ml", "l", "μl", "µl", "ul", "nl", "g", "mg", "kg", "μg", "µg", "ug", "ng", "u", "ku"}
 # 包裝單位不在品項資料裡修改：每次入庫時再選這批分裝成什麼（組員試用回饋後的修改）
 EDITABLE = {"name": "名稱", "unit": "單位", "safety_stock": "安全庫存量",
             "location": "存放位置", "category": "類別", "vendor": "廠商"}
@@ -56,6 +58,20 @@ class UseResult:
 
 
 @dataclass
+class UndoStockInResult:
+    log_id: str
+    reagent_id: str
+    name: str
+    unit: str
+    removed: int          # 移除了幾個包裝
+    qty: float            # 移除的總量
+    first_no: int
+    last_no: int
+    total_after: float
+    container: str = "瓶"
+
+
+@dataclass
 class UndoResult:
     log_id: str
     reagent_id: str
@@ -73,17 +89,29 @@ def q(value: float, unit: str) -> str:
     return f"{value:g} {unit}".strip()
 
 
+def is_whole(container: str, size: float, unit: str) -> bool:
+    """整件入庫的包裝：包裝單位就是數量單位，每個剛好 1 個（例如 1 支細菌、1 盒 KIT）。"""
+    return container == unit and abs(float(size) - 1) < 1e-9
+
+
+def can_stock_whole(unit: str) -> bool:
+    """單位是「個數」（支、盒、片…）才能整件入庫；mL、g 這類容量單位只能分裝。"""
+    return unit.strip().lower() not in MEASURE_UNITS
+
+
 def package_text(b: pd.DataFrame) -> tuple[str, str]:
     """把一種試劑的在庫包裝整理成兩段文字：
     ("15 管", "10 mL 裝 10 管、20 mL 裝 5 管")。b 需含 container、initial_qty 欄位與 unit 欄位。
-    分裝容量不同時也看得出各是多少（組員試用回饋）。"""
+    分裝容量不同時也看得出各是多少（組員試用回饋）；整件入庫的直接寫「10 支」，
+    不寫成「1 支裝 10 支」（第二次試用回饋）。"""
     if b.empty:
         return "0", ""
     count = b.groupby("container", sort=False).size()
     total = "、".join(f"{n} {c}" for c, n in count.items())
     unit = b.unit.iloc[0]
     size = b.groupby(["initial_qty", "container"], sort=True).size()
-    detail = "、".join(f"{q(v, unit)} 裝 {n} {c}" for (v, c), n in size.items())
+    detail = "、".join(f"{n} {c}" if is_whole(c, v, unit) else f"{q(v, unit)} 裝 {n} {c}"
+                      for (v, c), n in size.items())
     return total, detail
 
 
@@ -226,6 +254,10 @@ class Inventory:
             raise InventoryError(f"一次入庫最多 200 {c}，請確認是否輸入錯誤")
         if qty_per_bottle <= 0:
             raise InventoryError(f"每{c}容量必須大於 0")
+        if c == unit and not is_whole(c, qty_per_bottle, unit):
+            # 避免「10 支裝 1 支」這種看不懂的寫法（第二次試用回饋）
+            raise InventoryError(f"包裝單位和數量單位都是「{c}」時，每{c}就是 1 {unit}；"
+                                 f"現成不用分裝的請用「整件入庫」，要分裝請改選其他包裝單位")
         exp = parse_date(expiry_date)
         rec = parse_date(received_date) if received_date else self.today
         if exp < rec:
@@ -248,10 +280,97 @@ class Inventory:
         if reagent["container"] != c:  # 記住這次的包裝單位，下次入庫預設帶入
             reagents.loc[reagents.reagent_id == reagent_id, "container"] = c
             self.storage.save("reagents", reagents)
-        log = self._log(log, user, "入庫", reagent_id, qty=n_bottles * qty_per_bottle,
-                        note=f"{n_bottles} {c} × 每{c} {q(qty_per_bottle, unit)}，序號 #{start}～#{start + n_bottles - 1}")
+        how = (f"{n_bottles} {c}（整件入庫）" if is_whole(c, qty_per_bottle, unit)
+               else f"{n_bottles} {c} × 每{c} {q(qty_per_bottle, unit)}")
+        end = start + n_bottles - 1
+        nos = f"#{start}" if n_bottles == 1 else f"#{start}～#{end}"
+        log = self._log(log, user, "入庫", reagent_id, qty=n_bottles * qty_per_bottle, note=f"{how}，序號 {nos}")
         self.storage.save("usage_log", log)
         return ids
+
+    def stock_in_whole(self, reagent_id: str, n: int, expiry_date: str, user: str = "",
+                       received_date: str | None = None) -> list[str]:
+        """整件入庫：買來就直接放、不用分裝的東西（例如 10 支細菌、1 盒 KIT），
+        每一個就是一個包裝、數量 1。"""
+        unit = self.get_reagent(reagent_id)["unit"]
+        if not can_stock_whole(unit):
+            raise InventoryError(f"單位是 {unit} 的試劑要用分裝入庫（填每個包裝裝多少 {unit}）")
+        return self.stock_in(reagent_id, n, 1, expiry_date, user, received_date, container=unit)
+
+    # ---------- 撤銷入庫（第二次試用回饋：入庫數量輸錯時要能改） ----------
+    def _undone(self, log: pd.DataFrame, action: str) -> set[str]:
+        return set(log[log.action == action].note.str.extract(r"^撤銷 (L\d+)")[0].dropna())
+
+    def _batch(self, rec: pd.Series, bottles: pd.DataFrame) -> pd.DataFrame:
+        """一筆入庫紀錄對應到的包裝（由備註的「序號 #a～#b」找出）。"""
+        m = pd.Series([rec.note]).str.extract(r"序號 #(\d+)(?:～#(\d+))?").iloc[0]
+        if pd.isna(m[0]):
+            raise InventoryError(f"{rec.log_id} 沒有序號資料，無法撤銷")
+        a = int(m[0])
+        b = a if pd.isna(m[1]) else int(m[1])
+        return bottles[(bottles.reagent_id == rec.reagent_id) & bottles.bottle_no.between(a, b)]
+
+    def _batch_problem(self, batch: pd.DataFrame) -> str:
+        """這批包裝不能撤銷的原因；可以撤銷時回傳空字串。"""
+        if batch.empty:
+            return "找不到這批包裝"
+        used = batch[(batch.status != IN_STOCK) | (batch.remaining_qty < batch.initial_qty - 1e-9)]
+        if len(used):
+            return "已有領用（" + "、".join(f"#{n}" for n in used.bottle_no) + "）"
+        return ""
+
+    def recent_stock_ins(self, limit: int = 10) -> pd.DataFrame:
+        """最近的入庫紀錄（已撤銷、已刪除品項的不列出），最新的在最上面；
+        can_undo＝這批包裝都還沒被領用，可以撤銷。"""
+        reagents, bottles, log = self._tables()
+        active = set(reagents[reagents.active].reagent_id)
+        u = log[(log.action == "入庫") & ~log.log_id.isin(self._undone(log, "撤銷入庫"))
+                & log.reagent_id.isin(active)]
+        u = u.tail(limit).iloc[::-1].copy()
+        names = reagents.set_index("reagent_id")
+        u["name"] = u.reagent_id.map(names["name"])
+        u["unit"] = u.reagent_id.map(names["unit"])
+        u["qty_text"] = [q(a, b) for a, b in zip(u.qty, u.unit)]
+        problems = []
+        for _, rec in u.iterrows():
+            try:
+                problems.append(self._batch_problem(self._batch(rec, bottles)))
+            except InventoryError as e:
+                problems.append(str(e))
+        u["problem"] = problems
+        u["can_undo"] = [p == "" for p in problems]
+        u["undo_text"] = ["可撤銷" if p == "" else f"不能撤銷：{p}" for p in problems]
+        return u.reset_index(drop=True)
+
+    @locked
+    def undo_stock_in(self, log_id: str, user: str = "") -> UndoStockInResult:
+        """撤銷一筆入庫：把這批包裝從庫存移除（必須都還沒被領用），留下「撤銷入庫」紀錄。
+        移除後序號空出來，重新入庫時會再用同樣的號碼，已貼好的標籤不用重貼。"""
+        reagents, bottles, log = self._tables()
+        hit = log[log.log_id == log_id.strip().upper()]
+        if hit.empty:
+            raise InventoryError(f"找不到紀錄 {log_id}")
+        rec = hit.iloc[0]
+        if rec.action != "入庫":
+            raise InventoryError(f"{rec.log_id} 是「{rec.action}」紀錄，這裡只能撤銷入庫")
+        if rec.log_id in self._undone(log, "撤銷入庫"):
+            raise InventoryError(f"{rec.log_id} 已經撤銷過了")
+        if not reagents[(reagents.reagent_id == rec.reagent_id) & reagents.active].shape[0]:
+            raise InventoryError(f"{rec.log_id} 的試劑已經被刪除，不能撤銷")
+        reagent = self.get_reagent(rec.reagent_id)
+        batch = self._batch(rec, bottles)
+        problem = self._batch_problem(batch)
+        if problem:
+            raise InventoryError(f"{rec.log_id} 這批{problem}，不能撤銷；請先撤銷那幾筆領用，或用領用登錄實際用量")
+        bottles = bottles.drop(batch.index)
+        self.storage.save("bottles", bottles)
+        nos = sorted(int(n) for n in batch.bottle_no)
+        note = f"撤銷 {rec.log_id}（{rec.time} {rec.user} 入庫 {rec.note}）"
+        self.storage.save("usage_log", self._log(log, user, "撤銷入庫", rec.reagent_id, "",
+                                                  float(batch.initial_qty.sum()), note))
+        return UndoStockInResult(rec.log_id, rec.reagent_id, reagent["name"], reagent["unit"], len(batch),
+                                 float(batch.initial_qty.sum()), nos[0], nos[-1],
+                                 self.total_stock(rec.reagent_id, bottles), container=batch.container.iloc[0])
 
     # ---------- 查詢與先進先出 ----------
     def bottles_of(self, reagent_id: str, include_empty: bool = False) -> pd.DataFrame:
@@ -337,7 +456,7 @@ class Inventory:
     def recent_uses(self, limit: int = 10, user: str | None = None) -> pd.DataFrame:
         """最近的領用紀錄（已撤銷的不列出），最新的在最上面。"""
         reagents, bottles, log = self._tables()
-        undone = set(log[log.action == "撤銷領用"].note.str.extract(r"^撤銷 (L\d+)")[0].dropna())
+        undone = self._undone(log, "撤銷領用")
         active = set(reagents[reagents.active].reagent_id)  # 已刪除品項的紀錄不能撤銷，也不列出
         u = log[(log.action == "領用") & ~log.log_id.isin(undone) & log.reagent_id.isin(active)]
         if user:

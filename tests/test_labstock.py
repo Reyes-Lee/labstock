@@ -218,7 +218,7 @@ def test_TC24_包裝單位在入庫時指定且與舊資料相容(tmp_path, inv)
     assert inv.get_reagent(rid).container == "包"           # 記住上一次的包裝，下次預設帶入
     inv.stock_in(rid, 1, 25, "2030-12-31")                  # 沒指定 → 沿用「包」
     assert list(inv.bottles_of(rid).container) == ["包", "包", "包"]
-    assert inv.history(rid, 1).iloc[0].note == "1 包 × 每包 25 支，序號 #3～#3"
+    assert inv.history(rid, 1).iloc[0].note == "1 包 × 每包 25 支，序號 #3"
     # 模擬舊版資料（品項與包裝都沒有包裝單位欄位）→ 讀取時自動補「瓶」
     for table in ["reagents", "bottles"]:
         p = tmp_path / "data" / f"{table}.csv"
@@ -269,3 +269,55 @@ def test_TC28_紀錄的數量與備註都有單位(inv, taq):
     assert inv.recent_uses(1).iloc[0].qty_text == "10 μL"
     from labstock.search import stats
     assert "在庫包裝數" not in stats(inv)                     # 不同包裝相加沒有意義，總覽不再顯示
+
+
+# ---------- 第二次試用回饋 ----------
+def test_TC29_現成不用分裝的可整件入庫(inv):
+    bs = inv.add_reagent("BS 菌株", "支", 10)
+    kit = inv.add_reagent("KIT", "盒", 5)
+    ids = inv.stock_in_whole(bs, 10, "2027-11-27")
+    inv.stock_in_whole(kit, 1, "2027-11-27")
+    assert len(ids) == 10 and inv.get_reagent(bs).container == "支"
+    s = inv.summary().set_index("name")
+    assert tuple(s.loc["BS 菌株", ["total_text", "packages", "package_detail"]]) == ("10 支", "10 支", "10 支")
+    assert tuple(s.loc["KIT", ["total_text", "packages", "package_detail", "flag"]]) == ("1 盒", "1 盒", "1 盒", "低庫存")
+    assert inv.history(bs, 1).iloc[0].note == "10 支（整件入庫），序號 #1～#10"
+    inv.use(bs, 1)                                            # 用掉 1 支 → 剩 9 支、9 個包裝
+    assert inv.summary().set_index("name").loc["BS 菌株", "packages"] == "9 支"
+
+
+def test_TC30_整件與分裝的不合理輸入會被拒絕(inv):
+    bs = inv.add_reagent("BS 菌株", "支", 10)
+    water = inv.add_reagent("Q水", "mL", 30)
+    with pytest.raises(InventoryError, match="整件入庫"):    # 不會再出現「10 支裝 1 支」
+        inv.stock_in(bs, 1, 10, "2027-11-27", container="支")
+    with pytest.raises(InventoryError, match="分裝入庫"):    # mL 這類容量單位不能整件入庫
+        inv.stock_in_whole(water, 1, "2027-11-27")
+    assert inv.bottles_of(bs).empty and inv.bottles_of(water).empty
+
+
+def test_TC31_入庫輸錯可撤銷後重新入庫且序號沿用(inv):
+    water = inv.add_reagent("Q水", "mL", 30)
+    inv.stock_in(water, 10, 10, "2027-11-27", container="管")
+    inv.stock_in(water, 5, 21, "2027-11-27", container="管")   # 20 mL 輸成 21 mL
+    wrong = inv.recent_stock_ins(1).iloc[0]
+    assert wrong.can_undo
+    res = inv.undo_stock_in(wrong.log_id)
+    assert (res.removed, res.qty, res.first_no, res.last_no, res.total_after) == (5, 105, 11, 15, 100)
+    inv.stock_in(water, 5, 20, "2027-11-27", container="管")
+    assert list(inv.bottles_of(water).bottle_no[-5:]) == [11, 12, 13, 14, 15]
+    assert inv.summary().iloc[0].package_detail == "10 mL 裝 10 管、20 mL 裝 5 管"
+    assert wrong.log_id not in set(inv.recent_stock_ins().log_id)
+    with pytest.raises(InventoryError, match="已經撤銷過"):
+        inv.undo_stock_in(wrong.log_id)
+
+
+def test_TC32_已有領用的入庫不能撤銷且資料不變(inv, taq):
+    inv.use(taq, 10)
+    rec = inv.recent_stock_ins(1).iloc[0]
+    assert not rec.can_undo and "#1" in rec.undo_text
+    with pytest.raises(InventoryError, match="已有領用"):
+        inv.undo_stock_in(rec.log_id)
+    assert inv.total_stock(taq) == 140
+    with pytest.raises(InventoryError, match="只能撤銷入庫"):
+        inv.undo_stock_in(inv.recent_uses(1).iloc[0].log_id)

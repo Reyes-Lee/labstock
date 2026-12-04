@@ -321,3 +321,16 @@ def test_TC32_已有領用的入庫不能撤銷且資料不變(inv, taq):
     assert inv.total_stock(taq) == 140
     with pytest.raises(InventoryError, match="只能撤銷入庫"):
         inv.undo_stock_in(inv.recent_uses(1).iloc[0].log_id)
+
+
+def test_TC33_單位清單分容量與個數且寫法統一(inv):
+    from labstock.inventory import COUNT_CHOICES, MEASURE_CHOICES, can_stock_whole
+    assert not any(can_stock_whole(u) for u in MEASURE_CHOICES)      # 容量／重量：只能分裝
+    assert all(can_stock_whole(u) for u in COUNT_CHOICES)            # 個數：可整件入庫
+    water = inv.add_reagent("Q水", "ml", 30)                         # 小寫 ml 統一成 mL
+    assert inv.get_reagent(water).unit == "mL"
+    plate = inv.add_reagent("96 孔盤", "片", 2)                       # 清單以外的個數單位也可以整件入庫
+    inv.stock_in_whole(plate, 3, "2027-11-27")
+    assert inv.summary().set_index("reagent_id").loc[plate].package_detail == "3 片"
+    inv.edit_reagent(water, unit="ul")                               # 編輯時也統一（沒有庫存才能改）
+    assert inv.get_reagent(water).unit == "μL"

@@ -24,7 +24,8 @@ import streamlit as st
 from labstock import __version__
 from labstock.config import DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, SAMPLE_DATA_DIR, load_email_settings
 from labstock.export import report_frame
-from labstock.inventory import CONTAINERS, Inventory, InventoryError, can_stock_whole, parse_date
+from labstock.inventory import (CONTAINERS, COUNT_CHOICES, MEASURE_CHOICES, Inventory, InventoryError,
+                                can_stock_whole, parse_date)
 from labstock.notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from labstock.search import SORT_KEYS, search, sort_summary, stats, stock_figure
 from labstock.storage import Storage
@@ -130,6 +131,27 @@ def flash(kind: str, msg: str) -> None:
 def show_flash() -> None:
     for kind, msg in st.session_state.pop("flash", []):
         getattr(st, kind)(msg)
+
+
+OTHER_UNIT = "其他（自行輸入）"
+
+
+def unit_label(u: str) -> str:
+    if u == OTHER_UNIT:
+        return u
+    return f"{u} — 容量，只能分裝" if u in MEASURE_CHOICES else f"{u} — 個數，可整件入庫"
+
+
+def unit_field(col_sel, col_other, label: str, key: str, current: str | None = None) -> str:
+    """單位下拉選單（第三次試用回饋）：容量單位與個數單位分開列出，並標明能不能整件入庫；
+    清單沒有的單位選「其他」再自行輸入。回傳選好的單位，沒選回傳空字串。"""
+    options = MEASURE_CHOICES + COUNT_CHOICES + [OTHER_UNIT]
+    if current is not None and current not in options:
+        options.insert(-1, current)
+    pick = col_sel.selectbox(label, options, index=options.index(current) if current is not None else None,
+                             format_func=unit_label, placeholder="請選擇單位", key=key)
+    other = col_other.text_input("其他單位（選「其他」才填）", key=key + "_other", placeholder="例如 rxn、cm")
+    return other.strip() if pick == OTHER_UNIT else (pick or "")
 
 
 def need_user() -> bool:
@@ -286,7 +308,11 @@ elif page == "入庫":
             way = st.radio("入庫方式", [WHOLE, SPLIT], horizontal=True, key=f"in_way_{r.reagent_id}",
                            index=0 if (first_time or last == r.unit) else 1)
         else:
-            way = SPLIT
+            # 第三次試用回饋：mL 的品項看不到入庫方式、不知道為什麼 → 一樣顯示，但固定為分裝並說明原因
+            way = st.radio("入庫方式", [WHOLE, SPLIT], index=1, horizontal=True, disabled=True,
+                           key=f"in_way_fixed_{r.reagent_id}")
+            st.caption(f"「{r['name']}」的單位是 {r.unit}（容量／重量），入庫時要填每個包裝裝多少，所以只能分裝入庫。"
+                       "整件入庫適用支、管、盒、瓶、片…這類以「個」計的單位；單位可到「品項管理」查看或修改。")
         if way == WHOLE:
             st.caption(f"買來就直接放的東西，例如 10 支細菌、1 盒 KIT：每一{r.unit}就是一個包裝，各自編號。")
             with st.form("in_whole_form"):
@@ -361,16 +387,17 @@ elif page == "品項管理":
                     label_visibility="collapsed")
     if mode == "新增品項":
         with st.form("add_form"):
-            a, b = st.columns(2)
-            name = a.text_input("試劑名稱 *")
-            unit = b.text_input("單位 *（數量、安全量都用這個單位）", placeholder="mL、g、支、μL")
+            name = st.text_input("試劑名稱 *")
+            a, b = st.columns([3, 2])
+            unit = unit_field(a, b, "單位 *（數量、安全量都用這個單位）", "add_unit")
             a, b, c3 = st.columns(3)
             safety = a.number_input("安全庫存量 *（單位同上；低於此數量就提醒）", min_value=0.0, step=1.0, format="%g")
             loc = b.text_input("存放位置", placeholder="-20°C 冰箱 A 層")
             cat = c3.text_input("類別", placeholder="酵素、耗材…")
             vendor = st.text_input("廠商")
-            st.caption("包裝單位（瓶、管、盒…）在「入庫」時依每批實際情況選擇；"
-                       "單位是支、盒這類個數的，入庫時也可以選「整件入庫」（不用分裝）。")
+            st.caption("單位分兩類：mL、g 這類容量／重量單位，入庫時要填每個包裝裝多少（分裝入庫）；"
+                       "支、管、盒、瓶、片…這類以「個」計的單位，入庫時可選「整件入庫」（現成、不用分裝）或分裝入庫。"
+                       "清單沒有的單位請選「其他」自行輸入。包裝單位（瓶、管…）在入庫時再依每批實際情況選擇。")
             ok = st.form_submit_button("新增", type="primary")
         if ok and not need_user():
             try:
@@ -387,9 +414,9 @@ elif page == "品項管理":
                 v_name = a.text_input("名稱", r["name"])
                 v_safety = b.number_input(f"安全庫存量（{r.unit}）", min_value=0.0, value=float(r.safety_stock), step=1.0, format="%g")
                 v_loc = c3.text_input("存放位置", r.location)
-                a, b = st.columns(2)
-                v_unit = a.text_input("單位（有庫存時不能改）", r.unit)
-                v_cat = b.text_input("類別", r.category)
+                a, b = st.columns([3, 2])
+                v_unit = unit_field(a, b, "單位（有庫存時不能改）", f"edit_unit_{r.reagent_id}", r.unit)
+                v_cat = st.text_input("類別", r.category)
                 v_vendor = st.text_input("廠商", r.vendor)
                 ok = st.form_submit_button("儲存修改", type="primary")
             if ok and not need_user():

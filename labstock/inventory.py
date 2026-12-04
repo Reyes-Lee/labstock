@@ -21,6 +21,12 @@ EMPTY = "用完"
 CONTAINERS = ["瓶", "管", "盒", "包", "罐", "箱", "袋", "支"]
 # 容量／重量單位：這些單位只能「分裝」入庫；其他單位（支、盒、片…）也可以「整件入庫」
 MEASURE_UNITS = {"ml", "l", "μl", "µl", "ul", "nl", "g", "mg", "kg", "μg", "µg", "ug", "ng", "u", "ku"}
+# 新增品項時可直接選的單位（第三次試用回饋：只寫「支、盒」看起來選項太少，也不知道哪些能整件入庫）
+MEASURE_CHOICES = ["mL", "μL", "L", "g", "mg", "μg", "kg", "U"]
+COUNT_CHOICES = ["支", "管", "盒", "瓶", "包", "片", "個", "組", "套", "盤", "袋", "罐", "箱", "張", "卷", "顆"]
+# 容量單位的大小寫、寫法統一（ml → mL、ul → μL），避免同一單位有兩種寫法
+_CANONICAL = {"ml": "mL", "l": "L", "μl": "μL", "µl": "μL", "ul": "μL", "nl": "nL", "g": "g", "mg": "mg",
+              "kg": "kg", "μg": "μg", "µg": "μg", "ug": "μg", "ng": "ng", "u": "U", "ku": "kU"}
 # 包裝單位不在品項資料裡修改：每次入庫時再選這批分裝成什麼（組員試用回饋後的修改）
 EDITABLE = {"name": "名稱", "unit": "單位", "safety_stock": "安全庫存量",
             "location": "存放位置", "category": "類別", "vendor": "廠商"}
@@ -99,6 +105,19 @@ def can_stock_whole(unit: str) -> bool:
     return unit.strip().lower() not in MEASURE_UNITS
 
 
+def normalize_unit(unit: str) -> str:
+    """統一容量單位寫法：normalize_unit("ml") → "mL"；個數單位（支、盒…）原樣保留。"""
+    unit = str(unit).strip()
+    return _CANONICAL.get(unit.lower(), unit)
+
+
+def unit_kind(unit: str) -> str:
+    """說明這個單位入庫時能用哪些方式（新增品項、入庫頁的提示文字）。"""
+    if can_stock_whole(unit):
+        return "個數單位：可整件入庫或分裝入庫"
+    return "容量／重量單位：只能分裝入庫"
+
+
 def package_text(b: pd.DataFrame) -> tuple[str, str]:
     """把一種試劑的在庫包裝整理成兩段文字：
     ("15 管", "10 mL 裝 10 管、20 mL 裝 5 管")。b 需含 container、initial_qty 欄位與 unit 欄位。
@@ -159,11 +178,11 @@ class Inventory:
     @locked
     def add_reagent(self, name: str, unit: str, safety_stock: float, location: str = "",
                     category: str = "", vendor: str = "", user: str = "", container: str = "瓶") -> str:
-        name, unit = name.strip(), unit.strip()
+        name, unit = name.strip(), normalize_unit(unit)
         if not name:
             raise InventoryError("試劑名稱不可空白")
         if not unit:
-            raise InventoryError("單位不可空白（例如 mL、g、支、管）")
+            raise InventoryError("單位不可空白（請選擇或輸入單位，例如 mL、g、支、管）")
         try:
             safety_stock = float(safety_stock)
         except (TypeError, ValueError):
@@ -194,6 +213,8 @@ class Inventory:
             raise InventoryError(f"不能修改的欄位：{', '.join(unknown)}")
         new = {k: (str(v).strip() if k != "safety_stock" else v) for k, v in changes.items()
                if v is not None and str(v).strip() != ""}
+        if "unit" in new:
+            new["unit"] = normalize_unit(new["unit"])
         if "safety_stock" in new:
             try:
                 new["safety_stock"] = float(new["safety_stock"])

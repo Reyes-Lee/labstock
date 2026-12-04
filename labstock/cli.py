@@ -13,7 +13,8 @@ import pandas as pd
 from . import __version__
 from .config import BASE_DIR, DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, SAMPLE_DATA_DIR, load_email_settings
 from .export import export_bottles, export_report
-from .inventory import CONTAINERS, Inventory, InventoryError, can_stock_whole, parse_date
+from .inventory import (CONTAINERS, COUNT_CHOICES, MEASURE_CHOICES, Inventory, InventoryError, can_stock_whole,
+                        parse_date)
 from .notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from .search import SORT_KEYS, plot_stock, search, sort_summary, stats
 from .storage import Storage
@@ -187,6 +188,8 @@ class App:
             way = ask(f"入庫方式  1 整件入庫（現成、不用分裝，每一{unit}一個）  2 分裝入庫"
                       f"（直接 Enter＝{default}）：") or default
             whole = way == "1"
+        else:  # 第三次試用回饋：說明為什麼沒有入庫方式可選
+            print(f"  （單位是 {unit}，屬於容量／重量單位，要填每個包裝裝多少，所以只能分裝入庫）")
         if whole:
             n = ask(f"這次入庫幾{unit}：")
             exp = ask("效期（YYYY-MM-DD）：")
@@ -209,13 +212,18 @@ class App:
     # 4 新增
     def add(self):
         name = ask("試劑名稱：")
-        unit = ask("單位（mL、g、支…；數量與安全量都用這個單位）：")
+        print(f"  單位（數量與安全量都用這個單位）\n"
+              f"    容量／重量（只能分裝入庫）：{'、'.join(MEASURE_CHOICES)}\n"
+              f"    個數（可整件入庫）　　　　：{'、'.join(COUNT_CHOICES)}\n"
+              f"    清單沒有的單位也可以直接輸入")
+        unit = ask("單位：")
         safety = ask(f"安全庫存量（單位 {unit}；低於此數量就提醒）：")
         loc = ask("存放位置（例如 -20°C 冰箱 A 層）：")
         cat = ask("類別（可空白）：")
         vendor = ask("廠商（可空白）：")
         rid = self.inv.add_reagent(name, unit, safety, loc, cat, vendor, self.user)
-        print(f"  ✔ 已新增 {rid}「{name}」。")
+        unit = self.inv.get_reagent(rid).unit  # 容量單位寫法已統一（例如 ml → mL）
+        print(f"  ✔ 已新增 {rid}「{name}」，單位 {unit}。")
         if ask("要現在入庫嗎？(y/n)：").lower() == "y":
             self._stock_in(rid, name, unit)
 

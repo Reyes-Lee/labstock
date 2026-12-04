@@ -35,7 +35,7 @@ def sort_summary(df: pd.DataFrame, key: str) -> pd.DataFrame:
 def stats(inv: Inventory) -> dict:
     s = inv.summary()
     return {
-        # 不再把各品項的包裝數加總：管、盒、支混在一起相加沒有意義（組員試用回饋）
+        # 不再把各品項的包裝數加總：管、盒、支混在一起相加沒有意義（試用回饋）
         "品項數": len(s),
         "正常品項": int(s.flag.str.startswith("正常").sum()),
         "低庫存品項": int(s.flag.str.startswith("低庫存").sum()),
@@ -76,7 +76,7 @@ def stock_figure(inv: Inventory):
         ax.text(min(p, cap) + right * 0.01, y, f"{p:.0f}%（{t:g} {u}）", va="center", fontsize=9)
     ax.set_xlim(0, right)
     ax.set_ylim(-0.6, len(s) - 0.4)
-    # 說明文字放在圖的下方，不和標題、長條重疊（組員回饋：字被遮住）
+    # 說明文字放在圖的下方，不和標題、長條重疊（試用回饋：字被遮住）
     ax.set_xlabel("可用量占安全庫存量的百分比（%）　虛線＝安全庫存量（100%）　紅色＝低於安全庫存")
     ax.set_title(f"LabStock 各試劑庫存狀態（{inv.today.isoformat()}）", pad=10)
     fig.tight_layout()

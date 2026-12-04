@@ -240,7 +240,7 @@ def test_TC25_一百五十種試劑仍可在一秒內完成查詢與領用(inv):
     assert time.perf_counter() - start < 1.0
 
 
-# ---------- 組員試用回饋後的修改 ----------
+# ---------- 試用回饋後的修改 ----------
 def test_TC26_分裝容量不同時顯示各容量的數量(inv):
     rid = inv.add_reagent("ddH2O", "mL", 30)
     inv.stock_in(rid, 10, 10, "2027-11-27", container="管")

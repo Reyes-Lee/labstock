@@ -54,7 +54,7 @@ DATA_DIR, FIXED_TODAY = setup(tuple(sys.argv[1:]))
 inv = Inventory(Storage(DATA_DIR), FIXED_TODAY or date.today())
 notifier = Notifier(load_email_settings(), DATA_DIR / "outbox")
 
-# 數量一律和單位寫在同一格（例如「318 mL」），安全量也標單位（組員試用回饋）
+# 數量一律和單位寫在同一格（例如「318 mL」），安全量也標單位（試用回饋）
 SUMMARY_COLS = {"reagent_id": "編號", "name": "試劑名稱", "total_text": "可用量", "safety_text": "安全量",
                 "packages": "在庫包裝", "package_detail": "包裝明細",
                 "nearest_expiry": "最近效期", "location": "存放位置", "flag": "狀態"}
@@ -89,7 +89,7 @@ def show_table(df: pd.DataFrame, cols: dict[str, str], flag_col: str | None = No
 
     fmt = {c: (lambda v: f"{v:g}") for c in view.columns if pd.api.types.is_float_dtype(view[c])}
     # 自己產生 HTML 表格：數量、日期等短欄位不換行，名稱、明細、備註等長文字自動換行，
-    # 整張表不會把字截斷（組員回饋：字被遮住）
+    # 整張表不會把字截斷（試用回饋：字被遮住）
     tid = f"t{uuid.uuid4().hex[:8]}"  # 每張表自己的 class，換行設定不會影響同頁其他表格
     css = ""
     for i, c in enumerate(view.columns):

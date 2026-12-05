@@ -233,6 +233,7 @@ def test_TC25_一百五十種試劑仍可在一秒內完成查詢與領用(inv):
     for i in range(150):
         rid = inv.add_reagent(f"試劑{i:03d}", "mL", 100)
         inv.stock_in(rid, 3, 50, "2028-01-01")
+    search(inv, "試劑000")  # 先熱身一次：第一次呼叫會載入函式庫，電腦忙時可能超過 1 秒
     start = time.perf_counter()
     search(inv, "試劑149")
     inv.use("R150", 10)

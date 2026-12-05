@@ -302,7 +302,7 @@ elif page == "入庫":
         last = inv.get_reagent(r.reagent_id).container
         # 兩種入庫方式（第二次試用回饋）：現成不用分裝的（10 支細菌、1 盒 KIT）直接以個數入庫；
         # 要分裝的（Q水分成 10 mL 一管）填每個包裝有多少
-        WHOLE, SPLIT = "整件入庫（現成、不用分裝）", "分裝入庫（每個包裝裝固定的量）"
+        WHOLE, SPLIT = "整件入庫（現成、不用分裝）", "分裝入庫（每個包裝有固定的量）"
         if can_stock_whole(r.unit):
             first_time = inv.bottles_of(r.reagent_id, include_empty=True).empty
             way = st.radio("入庫方式", [WHOLE, SPLIT], horizontal=True, key=f"in_way_{r.reagent_id}",

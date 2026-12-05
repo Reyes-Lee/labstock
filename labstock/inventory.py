@@ -120,16 +120,17 @@ def unit_kind(unit: str) -> str:
 
 def package_text(b: pd.DataFrame) -> tuple[str, str]:
     """把一種試劑的在庫包裝整理成兩段文字：
-    ("15 管", "10 mL 裝 10 管、20 mL 裝 5 管")。b 需含 container、initial_qty 欄位與 unit 欄位。
+    ("15 管", "每管 10 mL 有 10 管、每管 20 mL 有 5 管")。b 需含 container、initial_qty 欄位與 unit 欄位。
     分裝容量不同時也看得出各是多少（試用回饋）；整件入庫的直接寫「10 支」，
-    不寫成「1 支裝 10 支」（第二次試用回饋）。"""
+    不寫成「1 支裝 10 支」（第二次試用回饋）；寫「每包 25 支 有 3 包」，
+    不會看不出是總共 25 支還是 75 支（第四次試用回饋）。"""
     if b.empty:
         return "0", ""
     count = b.groupby("container", sort=False).size()
     total = "、".join(f"{n} {c}" for c, n in count.items())
     unit = b.unit.iloc[0]
     size = b.groupby(["initial_qty", "container"], sort=True).size()
-    detail = "、".join(f"{n} {c}" if is_whole(c, v, unit) else f"{q(v, unit)} 裝 {n} {c}"
+    detail = "、".join(f"{n} {c}" if is_whole(c, v, unit) else f"每{c} {q(v, unit)} 有 {n} {c}"
                       for (v, c), n in size.items())
     return total, detail
 
@@ -315,7 +316,7 @@ class Inventory:
         每一個就是一個包裝、數量 1。"""
         unit = self.get_reagent(reagent_id)["unit"]
         if not can_stock_whole(unit):
-            raise InventoryError(f"單位是 {unit} 的試劑要用分裝入庫（填每個包裝裝多少 {unit}）")
+            raise InventoryError(f"單位是 {unit} 的試劑要用分裝入庫（填每個包裝有多少 {unit}）")
         return self.stock_in(reagent_id, n, 1, expiry_date, user, received_date, container=unit)
 
     # ---------- 撤銷入庫（第二次試用回饋：入庫數量輸錯時要能改） ----------

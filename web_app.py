@@ -93,7 +93,7 @@ def show_table(df: pd.DataFrame, cols: dict[str, str], flag_col: str | None = No
     tid = f"t{uuid.uuid4().hex[:8]}"  # 每張表自己的 class，換行設定不會影響同頁其他表格
     css = ""
     for i, c in enumerate(view.columns):
-        if c in PHRASE_COLS:  # 只在「、」「，」之後換行，不把「500 mL 裝 2 瓶」「序號 #1～#2」拆開
+        if c in PHRASE_COLS:  # 只在「、」「，」之後換行，不把「每瓶 500 mL 有 2 瓶」「序號 #1～#2」拆開
             sep = PHRASE_COLS[c]
             view[c] = [sep.join(f"<span class='nb'>{html.escape(x)}</span>" for x in str(v).split(sep))
                        for v in view[c]]
@@ -301,7 +301,7 @@ elif page == "入庫":
     if r is not None:
         last = inv.get_reagent(r.reagent_id).container
         # 兩種入庫方式（第二次試用回饋）：現成不用分裝的（10 支細菌、1 盒 KIT）直接以個數入庫；
-        # 要分裝的（Q水分成 10 mL 一管）填每個包裝裝多少
+        # 要分裝的（Q水分成 10 mL 一管）填每個包裝有多少
         WHOLE, SPLIT = "整件入庫（現成、不用分裝）", "分裝入庫（每個包裝裝固定的量）"
         if can_stock_whole(r.unit):
             first_time = inv.bottles_of(r.reagent_id, include_empty=True).empty
@@ -311,7 +311,7 @@ elif page == "入庫":
             # 第三次試用回饋：mL 的品項看不到入庫方式、不知道為什麼 → 一樣顯示，但固定為分裝並說明原因
             way = st.radio("入庫方式", [WHOLE, SPLIT], index=1, horizontal=True, disabled=True,
                            key=f"in_way_fixed_{r.reagent_id}")
-            st.caption(f"「{r['name']}」的單位是 {r.unit}（容量／重量），入庫時要填每個包裝裝多少，所以只能分裝入庫。"
+            st.caption(f"「{r['name']}」的單位是 {r.unit}（容量／重量），入庫時要填每個包裝有多少，所以只能分裝入庫。"
                        "整件入庫適用支、管、盒、瓶、片…這類以「個」計的單位；單位可到「品項管理」查看或修改。")
         if way == WHOLE:
             st.caption(f"買來就直接放的東西，例如 10 支細菌、1 盒 KIT：每一{r.unit}就是一個包裝，各自編號。")
@@ -339,7 +339,7 @@ elif page == "入庫":
             with st.form("in_form"):
                 a, b, d = st.columns(3)
                 n = a.number_input(f"這次分裝幾{c}", min_value=1, max_value=200, value=1, step=1)
-                q = b.number_input(f"每{c}裝多少 {r.unit}", min_value=0.0, step=1.0, format="%g")
+                q = b.number_input(f"每{c}有多少 {r.unit}", min_value=0.0, step=1.0, format="%g")
                 exp_d = d.date_input("效期", value=inv.today + timedelta(days=365))
                 ok = st.form_submit_button("確認入庫", type="primary")
             if ok and not need_user():
@@ -395,7 +395,7 @@ elif page == "品項管理":
             loc = b.text_input("存放位置", placeholder="-20°C 冰箱 A 層")
             cat = c3.text_input("類別", placeholder="酵素、耗材…")
             vendor = st.text_input("廠商")
-            st.caption("單位分兩類：mL、g 這類容量／重量單位，入庫時要填每個包裝裝多少（分裝入庫）；"
+            st.caption("單位分兩類：mL、g 這類容量／重量單位，入庫時要填每個包裝有多少（分裝入庫）；"
                        "支、管、盒、瓶、片…這類以「個」計的單位，入庫時可選「整件入庫」（現成、不用分裝）或分裝入庫。"
                        "清單沒有的單位請選「其他」自行輸入。包裝單位（瓶、管…）在入庫時再依每批實際情況選擇。")
             ok = st.form_submit_button("新增", type="primary")

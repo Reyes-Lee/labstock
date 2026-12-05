@@ -247,7 +247,7 @@ def test_TC26_分裝容量不同時顯示各容量的數量(inv):
     inv.stock_in(rid, 5, 20, "2027-11-27", container="管")
     r = inv.summary().iloc[0]
     assert (r.total_text, r.safety_text, r.packages) == ("200 mL", "30 mL", "15 管")
-    assert r.package_detail == "10 mL 裝 10 管、20 mL 裝 5 管"
+    assert r.package_detail == "每管 10 mL 有 10 管、每管 20 mL 有 5 管"
     inv.stock_in(rid, 1, 500, "2027-11-27", container="瓶")   # 同一品項也可以有不同包裝
     assert inv.summary().iloc[0].packages == "15 管、1 瓶"
 
@@ -306,7 +306,7 @@ def test_TC31_入庫輸錯可撤銷後重新入庫且序號沿用(inv):
     assert (res.removed, res.qty, res.first_no, res.last_no, res.total_after) == (5, 105, 11, 15, 100)
     inv.stock_in(water, 5, 20, "2027-11-27", container="管")
     assert list(inv.bottles_of(water).bottle_no[-5:]) == [11, 12, 13, 14, 15]
-    assert inv.summary().iloc[0].package_detail == "10 mL 裝 10 管、20 mL 裝 5 管"
+    assert inv.summary().iloc[0].package_detail == "每管 10 mL 有 10 管、每管 20 mL 有 5 管"
     assert wrong.log_id not in set(inv.recent_stock_ins().log_id)
     with pytest.raises(InventoryError, match="已經撤銷過"):
         inv.undo_stock_in(wrong.log_id)
@@ -334,3 +334,12 @@ def test_TC33_單位清單分容量與個數且寫法統一(inv):
     assert inv.summary().set_index("reagent_id").loc[plate].package_detail == "3 片"
     inv.edit_reagent(water, unit="ul")                               # 編輯時也統一（沒有庫存才能改）
     assert inv.get_reagent(water).unit == "μL"
+
+
+def test_TC34_包裝明細寫清楚每個包裝有多少(inv):
+    tube = inv.add_reagent("50 mL 離心管", "支", 50)
+    inv.stock_in(tube, 3, 25, "2027-11-27", container="包")
+    inv.stock_in(tube, 1, 50, "2027-11-27", container="箱")
+    r = inv.summary().set_index("reagent_id").loc[tube]
+    assert r.total_text == "125 支"                                  # 3 包 × 25 支 + 1 箱 × 50 支
+    assert r.package_detail == "每包 25 支 有 3 包、每箱 50 支 有 1 箱"  # 不會誤會成總共 25 支

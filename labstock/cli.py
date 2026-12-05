@@ -189,7 +189,7 @@ class App:
                       f"（直接 Enter＝{default}）：") or default
             whole = way == "1"
         else:  # 第三次試用回饋：說明為什麼沒有入庫方式可選
-            print(f"  （單位是 {unit}，屬於容量／重量單位，要填每個包裝裝多少，所以只能分裝入庫）")
+            print(f"  （單位是 {unit}，屬於容量／重量單位，要填每個包裝有多少，所以只能分裝入庫）")
         if whole:
             n = ask(f"這次入庫幾{unit}：")
             exp = ask("效期（YYYY-MM-DD）：")
@@ -200,7 +200,7 @@ class App:
             default = last if last in choices else choices[0]
             c = ask(f"這批分裝成什麼包裝（{'／'.join(choices)}；直接 Enter＝{default}）：") or default
             n = ask(f"這次分裝幾{c}：")
-            q = ask(f"每{c}裝多少 {unit}：")
+            q = ask(f"每{c}有多少 {unit}：")
             exp = ask("效期（YYYY-MM-DD）：")
             ids = self.inv.stock_in(rid, n, q, exp, self.user, container=c)
             what = f"{len(ids)} {c} × 每{c} {float(q):g} {unit}「{name}」"

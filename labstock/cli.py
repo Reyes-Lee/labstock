@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 import unicodedata
 from datetime import date
@@ -11,13 +10,13 @@ from pathlib import Path
 import pandas as pd
 
 from . import __version__
-from .config import BASE_DIR, DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, SAMPLE_DATA_DIR, load_email_settings
+from .config import BASE_DIR, DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, load_email_settings
 from .export import export_bottles, export_report
 from .inventory import (CONTAINERS, COUNT_CHOICES, MEASURE_CHOICES, Inventory, InventoryError, can_stock_whole,
-                        parse_date)
+                        no_range, parse_date)
 from .notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from .search import SORT_KEYS, plot_stock, search, sort_summary, stats
-from .storage import Storage
+from .storage import Storage, load_sample
 
 OUTPUT_DIR = BASE_DIR / "output"
 LINE = "─" * 60
@@ -180,41 +179,40 @@ class App:
         self._stock_in(r.reagent_id, r["name"], r.unit)
 
     def _stock_in(self, rid: str, name: str, unit: str):
+        # 第五次試用回饋：先問「這次拿到什麼」，再問「要不要換成小包裝」，前後分清楚
         last = self.inv.get_reagent(rid).container
-        whole = False
-        if can_stock_whole(unit):  # 單位是支、盒這類個數：可以整件入庫（第二次試用回饋）
-            first = self.inv.bottles_of(rid, include_empty=True).empty
-            default = "1" if (first or last == unit) else "2"
-            way = ask(f"入庫方式  1 整件入庫（現成、不用分裝，每一{unit}一個）  2 分裝入庫"
-                      f"（直接 Enter＝{default}）：") or default
-            whole = way == "1"
-        else:  # 第三次試用回饋：說明為什麼沒有入庫方式可選
-            print(f"  （單位是 {unit}，屬於容量／重量單位，要填每個包裝有多少，所以只能分裝入庫）")
-        if whole:
-            n = ask(f"這次入庫幾{unit}：")
-            exp = ask("效期（YYYY-MM-DD）：")
-            ids = self.inv.stock_in_whole(rid, n, exp, self.user)
-            what, c = f"{len(ids)} {unit}「{name}」（整件入庫）", unit
-        else:
-            choices = [x for x in CONTAINERS if x != unit]
-            default = last if last in choices else choices[0]
-            c = ask(f"這批分裝成什麼包裝（{'／'.join(choices)}；直接 Enter＝{default}）：") or default
-            n = ask(f"這次分裝幾{c}：")
-            q = ask(f"每{c}有多少 {unit}：")
-            exp = ask("效期（YYYY-MM-DD）：")
-            ids = self.inv.stock_in(rid, n, q, exp, self.user, container=c)
-            what = f"{len(ids)} {c} × 每{c} {float(q):g} {unit}「{name}」"
-        nos = [i.split("-")[1].lstrip("0") for i in ids]
-        nos = f"#{nos[0]}" if len(nos) == 1 else f"#{nos[0]}～#{nos[-1]}"
-        print(f"\n  ✔ 已入庫 {what}，自動編號 {nos}，請在每{c}上標上對應號碼。")
+        choices = ([unit] if can_stock_whole(unit) else []) + [x for x in CONTAINERS if x != unit]
+        default = last if last in choices else choices[0]
+        print("  【① 這次拿到的貨】")
+        gc = ask(f"這次拿到的貨品單位（{'／'.join(choices)}；直接 Enter＝{default}）：") or default
+        gn = ask(f"這次總共拿到幾{gc}：")
+        ge = None if gc == unit else ask(f"每{gc}有多少 {unit}：")
+        exp = ask("效期（YYYY-MM-DD）：")
+        ic = inn = ie = None
+        if gc != unit:
+            print("  【② 存放前，要不要換成小包裝？】例如 1 瓶 500 mL 換成 10 管 × 每管 50 mL")
+            if ask("  1 不用，照拿到的樣子存放  2 要，換成小包裝（直接 Enter＝1）：") == "2":
+                into = list(CONTAINERS)
+                d2 = "管" if "管" in into else into[0]
+                ic = ask(f"換成什麼包裝（{'／'.join(into)}；直接 Enter＝{d2}）：") or d2
+                inn = ask(f"總共換成幾{ic}：")
+                ie = None if ic == unit else ask(f"每{ic}有多少 {unit}：")
+        packs, how, total = self.inv.plan_receive(rid, gc, gn, ge, ic, inn, ie)
+        start = self.inv.next_no(rid)
+        print(f"\n  將入庫「{name}」：{how}，序號 {no_range(start, start + len(packs) - 1)}")
+        if ask("確認入庫？(y/n)：").lower() != "y":
+            print("  已取消。")
+            return
+        self.inv.receive(rid, gc, gn, ge, exp, self.user, into_container=ic, into_n=inn, into_each=ie)
+        print(f"\n  ✔ 已入庫「{name}」：{self.inv.history(rid, 1).iloc[0].note}。請在每個包裝貼上對應號碼。")
         print(f"  ✔ 可用總量：{self.inv.total_stock(rid):g} {unit}")
 
     # 4 新增
     def add(self):
         name = ask("試劑名稱：")
         print(f"  單位（數量與安全量都用這個單位）\n"
-              f"    容量／重量（只能分裝入庫）：{'、'.join(MEASURE_CHOICES)}\n"
-              f"    個數（可整件入庫）　　　　：{'、'.join(COUNT_CHOICES)}\n"
+              f"    容量／重量（入庫時填每個包裝有多少）：{'、'.join(MEASURE_CHOICES)}\n"
+              f"    以個計（入庫時可直接填拿到幾個）　　：{'、'.join(COUNT_CHOICES)}\n"
               f"    清單沒有的單位也可以直接輸入")
         unit = ask("單位：")
         safety = ask(f"安全庫存量（單位 {unit}；低於此數量就提醒）：")
@@ -275,8 +273,19 @@ class App:
             return
         res = self.inv.undo_stock_in(log_id, self.user)
         nos = f"#{res.first_no}" if res.first_no == res.last_no else f"#{res.first_no}～#{res.last_no}"
-        print(f"  ✔ 已撤銷 {res.log_id}：「{res.name}」移除 {res.removed} {res.container}（{nos}{'' if res.container == res.unit else f'，共 {res.qty:g} {res.unit}'}）；"
+        print(f"  ✔ 已撤銷 {res.log_id}：「{res.name}」移除 {res.packages}（{nos}{'' if res.container == res.unit else f'，共 {res.qty:g} {res.unit}'}）；"
               f"可用總量 {res.total_after:g} {res.unit}。請用選單 3 重新入庫正確的數量。")
+
+    # 12 全部清空（第五次試用回饋）
+    def clear_all(self):
+        n_items, n_logs = len(self.inv.summary()), len(self.inv.storage.load("usage_log"))
+        print(f"  ⚠ 會刪除全部 {n_items} 個品項、所有包裝和 {n_logs} 筆操作紀錄。"
+              "清空前會自動備份到資料夾裡的 backup/清空前_日期時間/。")
+        if ask("確定要清空請輸入「全部清空」（其他輸入＝取消）：") != "全部清空":
+            print("  已取消。")
+            return
+        folder = Path(self.inv.clear_all(self.user))
+        print(f"  ✔ 已清空全部資料；清空前的資料備份在 backup/{folder.name}/。可用選單 4 開始新增品項。")
 
     # 10 編輯品項
     def edit(self):
@@ -354,10 +363,11 @@ MENU = """
 {line}
  1. 查詢／搜尋試劑            6. 低庫存與到期清單／寄提醒
  2. 領用試劑（扣量）          7. 庫存統計與圖表
- 3. 入庫（整件或分裝）        8. 匯出庫存報表（CSV）
+ 3. 入庫（自動編序號）        8. 匯出庫存報表（CSV）
  4. 新增試劑品項              9. 撤銷領用紀錄
  5. 刪除試劑品項             10. 編輯試劑品項
  0. 離開                     11. 撤銷入庫紀錄
+                             12. 全部清空（重新開始）
 {line}"""
 
 
@@ -369,14 +379,11 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
 
     data_dir = Path(args.data)
-    if args.load_sample:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        for f in SAMPLE_DATA_DIR.glob("*.csv"):
-            shutil.copy(f, data_dir / f.name)
-        (data_dir / "notify_state.txt").unlink(missing_ok=True)
-        print(f"已載入範例資料到 {data_dir}")
-
     today = parse_date(args.today) if args.today else date.today()
+    if args.load_sample:
+        load_sample(data_dir, today)
+        print(f"已載入範例資料到 {data_dir}（日期已平移到 {today}）")
+
     inv = Inventory(Storage(data_dir), today)
     notifier = Notifier(load_email_settings(), data_dir / "outbox")
 
@@ -390,7 +397,7 @@ def main(argv: list[str] | None = None) -> None:
 
     actions = {"1": app.query, "2": app.use, "3": app.stock_in, "4": app.add, "5": app.remove,
                "6": app.alerts, "7": app.report_stats, "8": app.export, "9": app.undo, "10": app.edit,
-               "11": app.undo_stock_in}
+               "11": app.undo_stock_in, "12": app.clear_all}
     while True:
         print(MENU.format(line=LINE, user=user, today=today))
         try:
@@ -402,7 +409,7 @@ def main(argv: list[str] | None = None) -> None:
             break
         fn = actions.get(choice)
         if fn is None:
-            print("  請輸入 0～11。")
+            print("  請輸入 0～12。")
             continue
         try:
             fn()

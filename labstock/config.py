@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import configparser
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BASE_DIR / "data" / "lab"
 SAMPLE_DATA_DIR = BASE_DIR / "data" / "sample"
+SAMPLE_BASE_DATE = date(2026, 11, 27)  # 範例資料建立時的「今天」；載入時會平移到實際的今天
 CONFIG_FILE = BASE_DIR / "config.ini"
 
 EXPIRY_WARNING_DAYS = 30  # 幾天內到期要提醒

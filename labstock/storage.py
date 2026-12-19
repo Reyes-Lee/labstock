@@ -9,12 +9,12 @@ CSV 以 UTF-8-BOM（utf-8-sig）儲存，Excel 可直接開啟不會亂碼。
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
-from .config import BACKUP_KEEP
+from .config import BACKUP_KEEP, SAMPLE_BASE_DATE, SAMPLE_DATA_DIR
 
 TABLES: dict[str, list[str]] = {
     "reagents": ["reagent_id", "name", "category", "unit", "container", "location",
@@ -80,3 +80,27 @@ class Storage:
         olds = sorted(self.backup_dir.glob(f"{table}_*.csv"))
         for old in olds[:-BACKUP_KEEP]:
             old.unlink()
+
+
+def load_sample(data_dir: Path | str, today: date) -> None:
+    """把範例資料複製到 data_dir（會覆蓋），並把範例裡所有日期平移到以 today 為基準。
+
+    範例資料是以 SAMPLE_BASE_DATE（2026-11-27）建立的；平移後不論哪一天開啟，
+    「幾天後到期」「已過期」的情況都和範例設計的一樣，而畫面上的日期就是當天（第五次試用回饋）。"""
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    shift = timedelta(days=(today - SAMPLE_BASE_DATE).days)
+
+    def move(text: str) -> str:
+        text = str(text)
+        if len(text) < 10 or not text[:10].replace("-", "").isdigit():
+            return text
+        return (datetime.strptime(text[:10], "%Y-%m-%d").date() + shift).isoformat() + text[10:]
+
+    cols = {"reagents": ["created_at"], "bottles": ["received_date", "expiry_date"], "usage_log": ["time"]}
+    for table, date_cols in cols.items():
+        df = pd.read_csv(SAMPLE_DATA_DIR / f"{table}.csv", dtype=str, encoding="utf-8-sig").fillna("")
+        for c in date_cols:
+            df[c] = df[c].map(move)
+        df.to_csv(data_dir / f"{table}.csv", index=False, encoding="utf-8-sig")
+    (data_dir / "notify_state.txt").unlink(missing_ok=True)

@@ -2,7 +2,8 @@
 
 啟動：streamlit run web_app.py
       同一網路的其他電腦可用瀏覽器開啟 http://<這台電腦的 IP>:8501
-示範：streamlit run web_app.py -- --data data/demo --load-sample --today 2026-11-27
+示範：streamlit run web_app.py -- --data data/demo --load-sample
+      （範例資料的日期會自動平移到今天；要重現報告截圖可加 --today 2026-11-27）
 
 網頁版只是另一個「介面層」：所有計算都呼叫 labstock 套件裡的同一組函式，
 所以文字選單與網頁看到的是同一份資料、同一套規則。
@@ -12,7 +13,6 @@ from __future__ import annotations
 import argparse
 import html
 import io
-import shutil
 import sys
 import uuid
 from datetime import date, timedelta
@@ -22,13 +22,13 @@ import pandas as pd
 import streamlit as st
 
 from labstock import __version__
-from labstock.config import DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, SAMPLE_DATA_DIR, load_email_settings
+from labstock.config import DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, load_email_settings
 from labstock.export import report_frame
 from labstock.inventory import (CONTAINERS, COUNT_CHOICES, MEASURE_CHOICES, Inventory, InventoryError,
-                                can_stock_whole, parse_date)
+                                can_stock_whole, no_range, package_text, parse_date, q)
 from labstock.notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from labstock.search import SORT_KEYS, search, sort_summary, stats, stock_figure
-from labstock.storage import Storage
+from labstock.storage import Storage, load_sample
 
 st.set_page_config(page_title="LabStock 實驗室試劑庫存", page_icon="🧪", layout="wide")
 
@@ -42,15 +42,14 @@ def setup(argv: tuple[str, ...]):
     ap.add_argument("--today")
     args, _ = ap.parse_known_args(list(argv))
     data_dir = Path(args.data)
+    fixed = parse_date(args.today) if args.today else None
     if args.load_sample:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        for f in SAMPLE_DATA_DIR.glob("*.csv"):
-            shutil.copy(f, data_dir / f.name)
-        (data_dir / "notify_state.txt").unlink(missing_ok=True)
-    return data_dir, (parse_date(args.today) if args.today else None)
+        load_sample(data_dir, fixed or date.today())
+    return data_dir, fixed
 
 
 DATA_DIR, FIXED_TODAY = setup(tuple(sys.argv[1:]))
+# 沒有指定 --today 時，每次操作都重新取當天日期：網頁開著過了午夜，日期也會跟著換
 inv = Inventory(Storage(DATA_DIR), FIXED_TODAY or date.today())
 notifier = Notifier(load_email_settings(), DATA_DIR / "outbox")
 
@@ -139,11 +138,11 @@ OTHER_UNIT = "其他（自行輸入）"
 def unit_label(u: str) -> str:
     if u == OTHER_UNIT:
         return u
-    return f"{u} — 容量，只能分裝" if u in MEASURE_CHOICES else f"{u} — 個數，可整件入庫"
+    return f"{u} — 容量／重量" if u in MEASURE_CHOICES else f"{u} — 以個計"
 
 
 def unit_field(col_sel, col_other, label: str, key: str, current: str | None = None) -> str:
-    """單位下拉選單（第三次試用回饋）：容量單位與個數單位分開列出，並標明能不能整件入庫；
+    """單位下拉選單（第三次試用回饋）：容量／重量單位與以個計的單位分開列出；
     清單沒有的單位選「其他」再自行輸入。回傳選好的單位，沒選回傳空字串。"""
     options = MEASURE_CHOICES + COUNT_CHOICES + [OTHER_UNIT]
     if current is not None and current not in options:
@@ -297,61 +296,81 @@ elif page == "撤銷領用":
 
 elif page == "入庫":
     st.header("入庫")
+    st.caption("先填「這次拿到的貨」，再決定要不要換成小包裝（例如 1 瓶 500 mL 換成 10 管 × 每管 50 mL）。"
+               "每個包裝都會自動編序號，下方會先顯示將入庫的內容，確認無誤再按「確認入庫」。")
     r = reagent_picker("入庫的試劑", "in_pick")
     if r is not None:
-        last = inv.get_reagent(r.reagent_id).container
-        # 兩種入庫方式（第二次試用回饋）：現成不用分裝的（10 支細菌、1 盒 KIT）直接以個數入庫；
-        # 要分裝的（Q水分成 10 mL 一管）填每個包裝有多少
-        WHOLE, SPLIT = "整件入庫（現成、不用分裝）", "分裝入庫（每個包裝有固定的量）"
-        if can_stock_whole(r.unit):
-            first_time = inv.bottles_of(r.reagent_id, include_empty=True).empty
-            way = st.radio("入庫方式", [WHOLE, SPLIT], horizontal=True, key=f"in_way_{r.reagent_id}",
-                           index=0 if (first_time or last == r.unit) else 1)
+        rid, unit = r.reagent_id, r.unit
+        ver = st.session_state.get(f"in_ver_{rid}", 0)  # 入庫完成後加 1，表單就換成全新的空白欄位
+        k = lambda name: f"in_{name}_{rid}_{ver}"  # noqa: E731  每個品項各自記住填到一半的內容
+        last = inv.get_reagent(rid).container
+        # 第五次試用回饋：原本只問「分裝成什麼、分裝幾管」，看不出拿到的貨和放進冰箱的包裝是哪一個。
+        # 改成兩步：① 這次拿到什麼 ② 要不要換成小包裝；「分裝」一詞改成「換成」
+        got_choices = ([unit] if can_stock_whole(unit) else []) + [x for x in CONTAINERS if x != unit]
+        st.subheader("① 這次拿到的貨")
+        a, b = st.columns(2)
+        c3, d = st.columns(2)
+        gc = a.selectbox("這次拿到的貨品單位", got_choices, key=k("gc"),
+                         index=got_choices.index(last) if last in got_choices else 0,
+                         help="拿到 2 罐就選「罐」；預設帶入這個品項上一次入庫時的單位")
+        gn = b.number_input(f"這次總共拿到幾{gc}", min_value=1, max_value=200, value=1, step=1, key=k("gn"))
+        if gc == unit:
+            ge = 1.0
+            c3.markdown(f"<div style='padding-top:2.1rem;color:#666'>以「{unit}」計：每{unit}就是 1 {unit}，不用另外填數量</div>",
+                        unsafe_allow_html=True)
         else:
-            # 第三次試用回饋：mL 的品項看不到入庫方式、不知道為什麼 → 一樣顯示，但固定為分裝並說明原因
-            way = st.radio("入庫方式", [WHOLE, SPLIT], index=1, horizontal=True, disabled=True,
-                           key=f"in_way_fixed_{r.reagent_id}")
-            st.caption(f"「{r['name']}」的單位是 {r.unit}（容量／重量），入庫時要填每個包裝有多少，所以只能分裝入庫。"
-                       "整件入庫適用支、管、盒、瓶、片…這類以「個」計的單位；單位可到「品項管理」查看或修改。")
-        if way == WHOLE:
-            st.caption(f"買來就直接放的東西，例如 10 支細菌、1 盒 KIT：每一{r.unit}就是一個包裝，各自編號。")
-            with st.form("in_whole_form"):
-                a, d = st.columns(2)
-                n = a.number_input(f"這次入庫幾{r.unit}", min_value=1, max_value=200, value=1, step=1)
-                exp_d = d.date_input("效期", value=inv.today + timedelta(days=365))
-                ok = st.form_submit_button("確認入庫", type="primary")
-            if ok and not need_user():
-                try:
-                    ids = inv.stock_in_whole(r.reagent_id, n, exp_d.isoformat(), user)
-                    nos = [i.split("-")[1].lstrip("0") for i in ids]
-                    flash("success", f"已入庫 {len(ids)} {r.unit}「{r['name']}」（整件入庫），自動編號 "
-                          f"{'#' + nos[0] if len(nos) == 1 else f'#{nos[0]}～#{nos[-1]}'}，請在每{r.unit}上標上對應號碼。"
-                          f"可用總量：{inv.total_stock(r.reagent_id):g} {r.unit}")
-                    st.rerun()
-                except InventoryError as e:
-                    st.error(str(e))
+            ge = c3.number_input(f"每{gc}有多少 {unit}", min_value=0.0, value=None, step=1.0, format="%g",
+                                 placeholder="例如 500", key=k("ge"))
+        exp_d = d.date_input("效期", value=inv.today + timedelta(days=365), key=k("exp"))
+
+        ic = inn = ie = None
+        if gc != unit:
+            st.subheader("② 存放前，要不要換成小包裝？")
+            NO, YES = "不用，照拿到的樣子存放", "要，換成小包裝"
+            conv = st.radio("要不要換成小包裝", [NO, YES], horizontal=True, key=k("conv"),
+                            label_visibility="collapsed")
+            if conv == YES:
+                into_choices = list(CONTAINERS)  # 也可以換成同一種包裝，例如 1 管 500 μL 換成 10 管 × 50 μL
+                a, b, c3 = st.columns(3)
+                ic = a.selectbox("換成什麼包裝", into_choices, key=k("ic"),
+                                 index=into_choices.index("管") if "管" in into_choices else 0)
+                inn = b.number_input(f"總共換成幾{ic}", min_value=1, max_value=200, value=1, step=1, key=k("inn"))
+                if ic == unit:
+                    ie = 1.0
+                    c3.markdown(f"<div style='padding-top:2.1rem;color:#666'>每{unit}就是 1 {unit}</div>",
+                                unsafe_allow_html=True)
+                else:
+                    ie = c3.number_input(f"每{ic}有多少 {unit}", min_value=0.0, value=None, step=1.0, format="%g",
+                                         placeholder="例如 50", key=k("ie"))
+                st.caption(f"沒換完的量會留在原本的{gc}裡，一樣入庫並編號。")
+
+        st.subheader("③ 確認入庫" if gc != unit else "② 確認入庫")
+        plan = None
+        if ge is None or (ic is not None and ie is None):
+            st.info("請先填好上面的數量，這裡會顯示將入庫的內容。")
         else:
-            choices = [x for x in CONTAINERS if x != r.unit]  # 包裝單位和數量單位相同時就是整件入庫
-            c = st.selectbox("這批分裝成什麼包裝", choices, index=choices.index(last) if last in choices else 0,
-                             key=f"in_container_{r.reagent_id}", help="預設帶入這個品項上一次入庫的包裝")
-            st.caption("同一批貨分裝成不同容量時（例如 10 管 × 10 mL、5 管 × 20 mL），請分兩次入庫；"
-                       "查詢頁會顯示各容量各有幾個。")
-            with st.form("in_form"):
-                a, b, d = st.columns(3)
-                n = a.number_input(f"這次分裝幾{c}", min_value=1, max_value=200, value=1, step=1)
-                q = b.number_input(f"每{c}有多少 {r.unit}", min_value=0.0, step=1.0, format="%g")
-                exp_d = d.date_input("效期", value=inv.today + timedelta(days=365))
-                ok = st.form_submit_button("確認入庫", type="primary")
-            if ok and not need_user():
-                try:
-                    ids = inv.stock_in(r.reagent_id, n, q, exp_d.isoformat(), user, container=c)
-                    nos = [i.split("-")[1].lstrip("0") for i in ids]
-                    flash("success", f"已入庫 {len(ids)} {c} × 每{c} {q:g} {r.unit}「{r['name']}」，自動編號 "
-                          f"{'#' + nos[0] if len(nos) == 1 else f'#{nos[0]}～#{nos[-1]}'}，請在每{c}上標上對應號碼。"
-                          f"可用總量：{inv.total_stock(r.reagent_id):g} {r.unit}")
-                    st.rerun()
-                except InventoryError as e:
-                    st.error(str(e))
+            try:
+                packs, how, total = inv.plan_receive(rid, gc, gn, ge, ic, inn, ie)
+                start = inv.next_no(rid)
+                nos = no_range(start, start + len(packs) - 1)
+                after = package_text(pd.DataFrame({"container": [c for c, _ in packs],
+                                                   "initial_qty": [v for _, v in packs], "unit": unit}))[0]
+                st.info(f"將入庫「{r['name']}」：{how}。\n\n"
+                        f"入庫後共 {after}{'' if after == q(total, unit) else f'（合計 {q(total, unit)}）'}，"
+                        f"序號 {nos}，請在每個包裝貼上對應號碼。")
+                plan = True
+            except InventoryError as e:
+                st.warning(str(e))
+        if st.button("確認入庫", type="primary", disabled=plan is None, key=k("ok")) and not need_user():
+            try:
+                ids = inv.receive(rid, gc, gn, ge, exp_d.isoformat(), user, into_container=ic, into_n=inn, into_each=ie)
+                note = inv.history(rid, 1).iloc[0].note
+                flash("success", f"已入庫「{r['name']}」：{note}。請在每個包裝貼上對應號碼。"
+                      f"可用總量：{q(inv.total_stock(rid), unit)}")
+                st.session_state[f"in_ver_{rid}"] = ver + 1  # 清空表單，避免同一批重複入庫
+                st.rerun()
+            except InventoryError as e:
+                st.error(str(e))
 
     # 入庫輸入錯誤時撤銷整批（第二次試用回饋：輸錯容量只能全部重來）
     st.divider()
@@ -383,7 +402,7 @@ elif page == "入庫":
 
 elif page == "品項管理":
     st.header("品項管理")
-    mode = st.radio("動作", ["新增品項", "編輯品項", "刪除品項"], horizontal=True, key="item_mode",
+    mode = st.radio("動作", ["新增品項", "編輯品項", "刪除品項", "全部清空"], horizontal=True, key="item_mode",
                     label_visibility="collapsed")
     if mode == "新增品項":
         with st.form("add_form"):
@@ -395,8 +414,8 @@ elif page == "品項管理":
             loc = b.text_input("存放位置", placeholder="-20°C 冰箱 A 層")
             cat = c3.text_input("類別", placeholder="酵素、耗材…")
             vendor = st.text_input("廠商")
-            st.caption("單位分兩類：mL、g 這類容量／重量單位，入庫時要填每個包裝有多少（分裝入庫）；"
-                       "支、管、盒、瓶、片…這類以「個」計的單位，入庫時可選「整件入庫」（現成、不用分裝）或分裝入庫。"
+            st.caption("單位分兩類：mL、g 這類容量／重量單位，入庫時要填每個包裝有多少（例如每瓶 500 mL）；"
+                       "支、管、盒、片…這類以個計的單位，入庫時可以直接填拿到幾個（例如 10 支菌株）。"
                        "清單沒有的單位請選「其他」自行輸入。包裝單位（瓶、管…）在入庫時再依每批實際情況選擇。")
             ok = st.form_submit_button("新增", type="primary")
         if ok and not need_user():
@@ -438,6 +457,24 @@ elif page == "品項管理":
             if st.button("刪除", type="primary", disabled=not sure) and not need_user():
                 inv.deactivate_reagent(r.reagent_id, user)
                 flash("success", f"已刪除「{r['name']}」（歷史紀錄保留）。")
+                st.rerun()
+    if mode == "全部清空":
+        # 第五次試用回饋：試用完範例資料後，要能一次清空、重新輸入實驗室的實際品項
+        n_items = len(inv.summary())
+        n_logs = len(inv.storage.load("usage_log"))
+        if n_items == 0 and inv.storage.load("bottles").empty:
+            st.info("目前沒有任何品項，不需要清空。可以到「新增品項」開始輸入。")
+        else:
+            st.warning(f"會刪除全部 {n_items} 個品項、所有包裝和 {n_logs} 筆操作紀錄，清空後畫面上就沒有任何資料。")
+            st.caption("清空前會自動把整份資料備份到資料夾裡的 backup/清空前_日期時間/，按錯時可以請負責人把備份檔複製回來。"
+                       "用範例資料示範時（--load-sample），重新啟動網頁會再載入一次範例資料。")
+            ver = st.session_state.get("clear_ver", 0)
+            word = st.text_input("請輸入「全部清空」四個字確認", key=f"clear_word_{ver}")
+            if st.button("全部清空", type="primary", disabled=word.strip() != "全部清空") and not need_user():
+                folder = inv.clear_all(user)
+                st.session_state["clear_ver"] = ver + 1
+                flash("success", f"已清空全部資料。清空前的資料備份在 {Path(folder).relative_to(DATA_DIR)}/。"
+                      "可以到「新增品項」開始輸入實際品項。")
                 st.rerun()
 
 elif page == "提醒清單":

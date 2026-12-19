@@ -32,7 +32,7 @@ REAGENTS = [
     ("Trypsin-EDTA", "mL", 20, "-20°C 冰箱 B 層", "酵素", "廠商丁", "瓶"),
     ("95% 乙醇", "mL", 1000, "防爆櫃", "溶劑", "廠商乙", "瓶"),
     ("SDS 十二烷基硫酸鈉", "g", 10, "室溫試劑櫃", "粉末試劑", "廠商乙", "罐"),
-    ("質體萃取套組", "盒", 1, "室溫試劑櫃", "套組", "廠商甲", "盒"),  # 現成不用分裝：整件入庫
+    ("質體萃取套組", "盒", 1, "室溫試劑櫃", "套組", "廠商甲", "盒"),  # 以個計：拿到幾盒就是幾盒
 ]
 
 # 試劑編號, 瓶數, 每瓶容量, 效期, 入庫日
@@ -44,12 +44,15 @@ STOCK_IN = [
     ("R005", 1, 100, "2028-05-31", "2026-07-01"),
     ("R006", 2, 500, "2026-12-15", "2026-10-01"),
     ("R007", 1, 50, "2026-11-20", "2025-09-01"),   # 這瓶已過期，用來示範過期判斷
-    ("R007", 4, 25, "2027-08-31", "2026-08-01"),   # 另一批分裝成較小的管：示範不同容量並存
+    ("R007", 1, 100, "2027-08-31", "2026-08-01"),  # 拿到 1 瓶 100 mL，換成 4 管 × 25 mL（見 CONVERT）
     ("R008", 2, 100, "2026-12-20", "2026-09-20"),
     ("R009", 2, 2500, "2029-03-31", "2026-05-05"),
     ("R010", 1, 100, "2029-12-31", "2026-04-01"),
-    ("R011", 2, 1, "2027-09-30", "2026-10-15"),    # 整件入庫：包裝單位＝數量單位「盒」，每盒算 1 盒
+    ("R011", 2, 1, "2027-09-30", "2026-10-15"),    # 以個計：包裝單位＝品項單位「盒」，每盒算 1 盒
 ]
+
+# 拿到後換成小包裝的批次：(試劑編號, 效期) → (換成的包裝, 個數, 每個的量)；示範不同容量並存
+CONVERT = {("R007", "2027-08-31"): ("管", 4, 25)}
 
 # 試劑編號, 總用量, 操作者（依先進先出自動分配到各瓶）
 USAGE = [
@@ -77,8 +80,11 @@ def main() -> None:
     for name, unit, safety, loc, cat, vendor, container in REAGENTS:
         rid = inv.add_reagent(name, unit, safety, loc, cat, vendor, user="示範管理者")
         containers[rid] = container
-    for rid, n, q, exp, rec in STOCK_IN:  # 包裝單位在入庫時指定
-        inv.stock_in(rid, n, q, exp, user="示範管理者", received_date=rec, container=containers[rid])
+    for rid, n, q, exp, rec in STOCK_IN:  # 拿到的貨品單位在入庫時指定
+        ic, inn, ie = CONVERT.get((rid, exp), (None, None, None))
+        got = "瓶" if ic else containers[rid]
+        inv.receive(rid, got, n, q, exp, user="示範管理者", received_date=rec,
+                    into_container=ic, into_n=inn, into_each=ie)
     for rid, total, user in USAGE:
         consume(inv, rid, total, user)
     shutil.rmtree(OUT / "backup", ignore_errors=True)

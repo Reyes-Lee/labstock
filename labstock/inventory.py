@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import functools
+import shutil
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -19,15 +20,16 @@ from .storage import Storage
 IN_STOCK = "在庫"
 EMPTY = "用完"
 CONTAINERS = ["瓶", "管", "盒", "包", "罐", "箱", "袋", "支"]
-# 容量／重量單位：這些單位只能「分裝」入庫；其他單位（支、盒、片…）也可以「整件入庫」
+# 容量／重量單位：入庫時要填「每個包裝有多少」；其他單位（支、盒、片…）是以「個」計，
+# 拿到的貨品單位和品項單位相同時（例如拿到 10 支菌株），每個就算 1 個，不用再填
 MEASURE_UNITS = {"ml", "l", "μl", "µl", "ul", "nl", "g", "mg", "kg", "μg", "µg", "ug", "ng", "u", "ku"}
-# 新增品項時可直接選的單位（第三次試用回饋：只寫「支、盒」看起來選項太少，也不知道哪些能整件入庫）
+# 新增品項時可直接選的單位（第三次試用回饋：只寫「支、盒」看起來選項太少）
 MEASURE_CHOICES = ["mL", "μL", "L", "g", "mg", "μg", "kg", "U"]
 COUNT_CHOICES = ["支", "管", "盒", "瓶", "包", "片", "個", "組", "套", "盤", "袋", "罐", "箱", "張", "卷", "顆"]
 # 容量單位的大小寫、寫法統一（ml → mL、ul → μL），避免同一單位有兩種寫法
 _CANONICAL = {"ml": "mL", "l": "L", "μl": "μL", "µl": "μL", "ul": "μL", "nl": "nL", "g": "g", "mg": "mg",
               "kg": "kg", "μg": "μg", "µg": "μg", "ug": "μg", "ng": "ng", "u": "U", "ku": "kU"}
-# 包裝單位不在品項資料裡修改：每次入庫時再選這批分裝成什麼（試用回饋後的修改）
+# 包裝單位不在品項資料裡修改：每次入庫時再選這次拿到的貨品單位（試用回饋後的修改）
 EDITABLE = {"name": "名稱", "unit": "單位", "safety_stock": "安全庫存量",
             "location": "存放位置", "category": "類別", "vendor": "廠商"}
 
@@ -75,6 +77,7 @@ class UndoStockInResult:
     last_no: int
     total_after: float
     container: str = "瓶"
+    packages: str = ""    # 移除的包裝，例如「10 管、1 瓶」
 
 
 @dataclass
@@ -96,12 +99,13 @@ def q(value: float, unit: str) -> str:
 
 
 def is_whole(container: str, size: float, unit: str) -> bool:
-    """整件入庫的包裝：包裝單位就是數量單位，每個剛好 1 個（例如 1 支細菌、1 盒 KIT）。"""
+    """以「個」計的包裝：包裝單位就是品項單位，每個剛好 1 個（例如 1 支細菌、1 盒 KIT）。"""
     return container == unit and abs(float(size) - 1) < 1e-9
 
 
 def can_stock_whole(unit: str) -> bool:
-    """單位是「個數」（支、盒、片…）才能整件入庫；mL、g 這類容量單位只能分裝。"""
+    """單位是「個數」（支、盒、片…）時，拿到的貨可以直接用這個單位計（每個 1 個）；
+    mL、g 這類容量／重量單位一定要填每個包裝有多少。"""
     return unit.strip().lower() not in MEASURE_UNITS
 
 
@@ -112,27 +116,37 @@ def normalize_unit(unit: str) -> str:
 
 
 def unit_kind(unit: str) -> str:
-    """說明這個單位入庫時能用哪些方式（新增品項、入庫頁的提示文字）。"""
+    """說明這個單位入庫時要填什麼（新增品項時的提示文字）。"""
     if can_stock_whole(unit):
-        return "個數單位：可整件入庫或分裝入庫"
-    return "容量／重量單位：只能分裝入庫"
+        return "個數單位：入庫時直接填拿到幾個"
+    return "容量／重量單位：入庫時要填每個包裝有多少"
+
+
+def batch_text(n: int, container: str, size: float, unit: str) -> str:
+    """一組包裝的寫法：「4 管 × 每管 25 mL」；以個計的直接寫「10 支」。
+    包裝明細、入庫紀錄都用這個寫法（第五次試用回饋：統一成入庫紀錄的描述方式）。"""
+    if is_whole(container, size, unit):
+        return f"{n} {container}"
+    return f"{n} {container} × 每{container} {q(size, unit)}"
 
 
 def package_text(b: pd.DataFrame) -> tuple[str, str]:
     """把一種試劑的在庫包裝整理成兩段文字：
-    ("15 管", "每管 10 mL 有 10 管、每管 20 mL 有 5 管")。b 需含 container、initial_qty 欄位與 unit 欄位。
-    分裝容量不同時也看得出各是多少（試用回饋）；整件入庫的直接寫「10 支」，
-    不寫成「1 支裝 10 支」（第二次試用回饋）；寫「每包 25 支 有 3 包」，
-    不會看不出是總共 25 支還是 75 支（第四次試用回饋）。"""
+    ("15 管", "10 管 × 每管 10 mL、5 管 × 每管 20 mL")。b 需含 container、initial_qty 欄位與 unit 欄位。
+    先寫有幾個、再寫每個有多少，看得出總共有多少（第四、五次試用回饋）；以個計的直接寫「10 支」。"""
     if b.empty:
         return "0", ""
     count = b.groupby("container", sort=False).size()
     total = "、".join(f"{n} {c}" for c, n in count.items())
     unit = b.unit.iloc[0]
     size = b.groupby(["initial_qty", "container"], sort=True).size()
-    detail = "、".join(f"{n} {c}" if is_whole(c, v, unit) else f"每{c} {q(v, unit)} 有 {n} {c}"
-                      for (v, c), n in size.items())
+    detail = "、".join(batch_text(n, c, v, unit) for (v, c), n in size.items())
     return total, detail
+
+
+def no_range(a: int, b: int) -> str:
+    """序號範圍：no_range(3, 12) → "#3～#12"；只有一個時 → "#3"。"""
+    return f"#{a}" if a == b else f"#{a}～#{b}"
 
 
 def parse_date(text: str) -> date:
@@ -255,31 +269,56 @@ class Inventory:
         self.storage.save("reagents", reagents)
         self.storage.save("usage_log", self._log(log, user, "刪除品項", reagent_id, note=reagent["name"]))
 
-    # ---------- F2 分裝入庫與瓶號 ----------
-    @locked
-    def stock_in(self, reagent_id: str, n_bottles: int, qty_per_bottle: float,
-                 expiry_date: str, user: str = "", received_date: str | None = None,
-                 container: str | None = None) -> list[str]:
-        """入庫一批：這批分裝成 n_bottles 個 container，每個 qty_per_bottle。
-        container 沒給時沿用這個品項上一次入庫的包裝單位。"""
+    # ---------- F2 入庫與序號 ----------
+    def plan_receive(self, reagent_id: str, got_container: str, got_n, got_each=None,
+                     into_container: str | None = None, into_n=None, into_each=None):
+        """檢查入庫內容並算出要建立哪些包裝（不寫入資料；入庫頁的預覽也用這個）。
+        回傳 (包裝清單 [(包裝單位, 每個的量)…], 入庫內容的文字, 拿到的總量)。"""
         reagent = self.get_reagent(reagent_id)
-        c = (container or "").strip() or reagent["container"]
         unit = reagent["unit"]
-        try:
-            n_bottles = int(n_bottles)
-            qty_per_bottle = float(qty_per_bottle)
-        except (TypeError, ValueError):
-            raise InventoryError(f"數量與每{c}容量必須是數字")
-        if n_bottles < 1:
-            raise InventoryError(f"至少要入庫 1 {c}")
-        if n_bottles > 200:
-            raise InventoryError(f"一次入庫最多 200 {c}，請確認是否輸入錯誤")
-        if qty_per_bottle <= 0:
-            raise InventoryError(f"每{c}容量必須大於 0")
-        if c == unit and not is_whole(c, qty_per_bottle, unit):
-            # 避免「10 支裝 1 支」這種看不懂的寫法（第二次試用回饋）
-            raise InventoryError(f"包裝單位和數量單位都是「{c}」時，每{c}就是 1 {unit}；"
-                                 f"現成不用分裝的請用「整件入庫」，要分裝請改選其他包裝單位")
+        gc = (got_container or "").strip() or reagent["container"]
+        got_n = self._count(got_n, gc, "拿到")
+        got_each = self._size(1 if gc == unit and got_each in (None, "") else got_each, gc, unit)
+        total = got_n * got_each
+        packs = [(gc, got_each)] * got_n
+        how = batch_text(got_n, gc, got_each, unit)
+        if into_container:
+            ic = into_container.strip()
+            into_n = self._count(into_n, ic, "換成")
+            into_each = self._size(1 if ic == unit and into_each in (None, "") else into_each, ic, unit)
+            used = into_n * into_each
+            if used > total + 1e-9:
+                raise InventoryError(f"換成的總量 {q(used, unit)}（{batch_text(into_n, ic, into_each, unit)}）"
+                                     f"比拿到的 {q(total, unit)} 還多，請確認數字")
+            left = round(total - used, 9)
+            packs = [(ic, into_each)] * into_n
+            how = f"拿到 {how}，換成 {batch_text(into_n, ic, into_each, unit)}"
+            if left > 1e-9:  # 沒換完的量留在原本的包裝，一樣入庫
+                if gc == unit:
+                    if abs(left - round(left)) > 1e-9:
+                        raise InventoryError(f"換完剩下 {q(left, unit)}，不是整數個，請確認數字")
+                    packs += [(gc, 1.0)] * int(round(left))
+                    how += f"，剩下 {q(left, unit)} 不換"
+                else:
+                    packs += [(gc, left)]
+                    how += f"，剩下的 {q(left, unit)} 留在 1 {gc}裡"
+        if len(packs) > 200:
+            raise InventoryError(f"這次會建立 {len(packs)} 個包裝，一次最多 200 個，請確認數字")
+        return packs, how, total
+
+    @locked
+    def receive(self, reagent_id: str, got_container: str, got_n, got_each=None,
+                expiry_date: str = "", user: str = "", received_date: str | None = None,
+                into_container: str | None = None, into_n=None, into_each=None) -> list[str]:
+        """入庫一次拿到的貨（第五次試用回饋：先寫「這次拿到什麼」，要換成小包裝時再寫「換成什麼」）。
+
+        拿到的貨：got_n 個 got_container，每個 got_each（貨品單位和品項單位相同時每個就是 1，可不填）。
+        換成小包裝（選填）：例如拿到 1 瓶 500 mL，換成 10 管 × 每管 50 mL；
+        沒換完的量留在原本的包裝裡一起入庫。每個包裝自動編序號；回傳新包裝的編號。"""
+        packs, how, total = self.plan_receive(reagent_id, got_container, got_n, got_each,
+                                              into_container, into_n, into_each)
+        reagent = self.get_reagent(reagent_id)
+        gc = (got_container or "").strip() or reagent["container"]
         exp = parse_date(expiry_date)
         rec = parse_date(received_date) if received_date else self.today
         if exp < rec:
@@ -287,37 +326,74 @@ class Inventory:
 
         reagents, bottles, log = self._tables()
         mine = bottles[bottles.reagent_id == reagent_id]
-        start = int(mine.bottle_no.max()) + 1 if not mine.empty else 1  # 瓶號接續編號
+        start = int(mine.bottle_no.max()) + 1 if not mine.empty else 1  # 序號接續編號
         rows, ids = [], []
-        for i in range(n_bottles):
+        for i, (c, v) in enumerate(packs):
             no = start + i
             bid = f"{reagent_id}-{no:03d}"
             ids.append(bid)
             rows.append({"bottle_id": bid, "reagent_id": reagent_id, "bottle_no": no, "container": c,
-                         "initial_qty": qty_per_bottle, "remaining_qty": qty_per_bottle,
+                         "initial_qty": v, "remaining_qty": v,
                          "received_date": rec.isoformat(), "expiry_date": exp.isoformat(),
                          "status": IN_STOCK})
         bottles = pd.concat([bottles, pd.DataFrame(rows)], ignore_index=True)
         self.storage.save("bottles", bottles)
-        if reagent["container"] != c:  # 記住這次的包裝單位，下次入庫預設帶入
-            reagents.loc[reagents.reagent_id == reagent_id, "container"] = c
+        if reagent["container"] != gc:  # 記住這次拿到的貨品單位，下次入庫預設帶入
+            reagents.loc[reagents.reagent_id == reagent_id, "container"] = gc
             self.storage.save("reagents", reagents)
-        how = (f"{n_bottles} {c}（整件入庫）" if is_whole(c, qty_per_bottle, unit)
-               else f"{n_bottles} {c} × 每{c} {q(qty_per_bottle, unit)}")
-        end = start + n_bottles - 1
-        nos = f"#{start}" if n_bottles == 1 else f"#{start}～#{end}"
-        log = self._log(log, user, "入庫", reagent_id, qty=n_bottles * qty_per_bottle, note=f"{how}，序號 {nos}")
+        log = self._log(log, user, "入庫", reagent_id, qty=total,
+                        note=f"{how}，序號 {no_range(start, start + len(packs) - 1)}")
         self.storage.save("usage_log", log)
         return ids
 
+    @staticmethod
+    def _count(n, c: str, verb: str) -> int:
+        try:
+            n = float(n)
+        except (TypeError, ValueError):
+            raise InventoryError(f"{verb}幾{c}必須是數字")
+        if n != int(n):
+            raise InventoryError(f"{verb}幾{c}必須是整數")
+        if n < 1:
+            raise InventoryError(f"{verb}的{c}數至少要 1")
+        if n > 200:
+            raise InventoryError(f"一次最多 200 {c}，請確認是否輸入錯誤")
+        return int(n)
+
+    @staticmethod
+    def _size(v, c: str, unit: str) -> float:
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise InventoryError(f"每{c}有多少 {unit} 必須是數字")
+        if v <= 0:
+            raise InventoryError(f"每{c}有多少 {unit} 必須大於 0")
+        if c == unit and abs(v - 1) > 1e-9:
+            # 避免「10 支 × 每支 10 支」這種看不懂的寫法（第二次試用回饋）
+            raise InventoryError(f"包裝單位和品項單位都是「{c}」時，每{c}就是 1 {unit}；"
+                                 f"如果一{c}裡面有好幾{unit}，請把包裝單位改成盒、包…")
+        return v
+
+    def next_no(self, reagent_id: str) -> int:
+        """下一個包裝的序號（入庫前預覽用）。"""
+        b = self.storage.load("bottles")
+        mine = b[b.reagent_id == reagent_id]
+        return int(mine.bottle_no.max()) + 1 if not mine.empty else 1
+
+    def stock_in(self, reagent_id: str, n_bottles: int, qty_per_bottle: float,
+                 expiry_date: str, user: str = "", received_date: str | None = None,
+                 container: str | None = None) -> list[str]:
+        """入庫 n_bottles 個 container，每個 qty_per_bottle（不換包裝）。"""
+        return self.receive(reagent_id, container or "", n_bottles, qty_per_bottle, expiry_date, user,
+                            received_date)
+
     def stock_in_whole(self, reagent_id: str, n: int, expiry_date: str, user: str = "",
                        received_date: str | None = None) -> list[str]:
-        """整件入庫：買來就直接放、不用分裝的東西（例如 10 支細菌、1 盒 KIT），
-        每一個就是一個包裝、數量 1。"""
+        """以個計入庫：拿到 10 支細菌、1 盒 KIT 這類東西，每一個就是一個包裝、數量 1。"""
         unit = self.get_reagent(reagent_id)["unit"]
         if not can_stock_whole(unit):
-            raise InventoryError(f"單位是 {unit} 的試劑要用分裝入庫（填每個包裝有多少 {unit}）")
-        return self.stock_in(reagent_id, n, 1, expiry_date, user, received_date, container=unit)
+            raise InventoryError(f"單位是 {unit} 的試劑要填每個包裝有多少 {unit}")
+        return self.receive(reagent_id, unit, n, 1, expiry_date, user, received_date)
 
     # ---------- 撤銷入庫（第二次試用回饋：入庫數量輸錯時要能改） ----------
     def _undone(self, log: pd.DataFrame, action: str) -> set[str]:
@@ -392,7 +468,28 @@ class Inventory:
                                                   float(batch.initial_qty.sum()), note))
         return UndoStockInResult(rec.log_id, rec.reagent_id, reagent["name"], reagent["unit"], len(batch),
                                  float(batch.initial_qty.sum()), nos[0], nos[-1],
-                                 self.total_stock(rec.reagent_id, bottles), container=batch.container.iloc[0])
+                                 self.total_stock(rec.reagent_id, bottles), container=batch.container.iloc[0],
+                                 packages=package_text(batch.assign(unit=reagent["unit"]))[0])
+
+    # ---------- 全部清空（第五次試用回饋） ----------
+    @locked
+    def clear_all(self, user: str = "") -> str:
+        """清空所有品項、包裝與紀錄，重新開始（例如試用完範例資料後改輸入實際品項）。
+        清空前把三個資料表整份複製到 backup/清空前_日期時間/，萬一按錯還能找回；回傳備份資料夾。"""
+        s = self.storage
+        folder = s.backup_dir / f"清空前_{datetime.now():%Y%m%d_%H%M%S}"
+        folder.mkdir(parents=True, exist_ok=True)
+        counts = []
+        for table, label in (("reagents", "品項"), ("bottles", "包裝"), ("usage_log", "紀錄")):
+            if s.path(table).exists():
+                shutil.copy(s.path(table), folder / s.path(table).name)
+            n = len(s.load(table))
+            counts.append(f"{n} 筆{label}")
+            s.save(table, s.load(table).iloc[0:0])
+        log = self._log(s.load("usage_log"), user, "全部清空", "",
+                        note=f"清空 {'、'.join(counts)}；清空前的資料備份在 backup/{folder.name}/")
+        s.save("usage_log", log)
+        return str(folder)
 
     # ---------- 查詢與先進先出 ----------
     def bottles_of(self, reagent_id: str, include_empty: bool = False) -> pd.DataFrame:

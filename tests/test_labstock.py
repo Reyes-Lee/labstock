@@ -44,7 +44,7 @@ def test_TC04_入庫自動編號且第二批接續(inv, taq):
 
 
 def test_TC05_入庫輸入錯誤會被拒絕(inv, taq):
-    with pytest.raises(InventoryError, match="至少要入庫 1"):
+    with pytest.raises(InventoryError, match="至少要 1"):
         inv.stock_in(taq, 0, 50, "2027-12-31")
     with pytest.raises(InventoryError, match="日期格式"):
         inv.stock_in(taq, 1, 50, "2027/12/31")
@@ -242,13 +242,13 @@ def test_TC25_一百五十種試劑仍可在一秒內完成查詢與領用(inv):
 
 
 # ---------- 試用回饋後的修改 ----------
-def test_TC26_分裝容量不同時顯示各容量的數量(inv):
+def test_TC26_同一試劑有不同容量的包裝時列出各有幾個(inv):
     rid = inv.add_reagent("ddH2O", "mL", 30)
     inv.stock_in(rid, 10, 10, "2027-11-27", container="管")
     inv.stock_in(rid, 5, 20, "2027-11-27", container="管")
     r = inv.summary().iloc[0]
     assert (r.total_text, r.safety_text, r.packages) == ("200 mL", "30 mL", "15 管")
-    assert r.package_detail == "每管 10 mL 有 10 管、每管 20 mL 有 5 管"
+    assert r.package_detail == "10 管 × 每管 10 mL、5 管 × 每管 20 mL"
     inv.stock_in(rid, 1, 500, "2027-11-27", container="瓶")   # 同一品項也可以有不同包裝
     assert inv.summary().iloc[0].packages == "15 管、1 瓶"
 
@@ -273,7 +273,7 @@ def test_TC28_紀錄的數量與備註都有單位(inv, taq):
 
 
 # ---------- 第二次試用回饋 ----------
-def test_TC29_現成不用分裝的可整件入庫(inv):
+def test_TC29_拿到以個計的東西直接入庫(inv):
     bs = inv.add_reagent("BS 菌株", "支", 10)
     kit = inv.add_reagent("KIT", "盒", 5)
     ids = inv.stock_in_whole(bs, 10, "2027-11-27")
@@ -282,17 +282,17 @@ def test_TC29_現成不用分裝的可整件入庫(inv):
     s = inv.summary().set_index("name")
     assert tuple(s.loc["BS 菌株", ["total_text", "packages", "package_detail"]]) == ("10 支", "10 支", "10 支")
     assert tuple(s.loc["KIT", ["total_text", "packages", "package_detail", "flag"]]) == ("1 盒", "1 盒", "1 盒", "低庫存")
-    assert inv.history(bs, 1).iloc[0].note == "10 支（整件入庫），序號 #1～#10"
+    assert inv.history(bs, 1).iloc[0].note == "10 支，序號 #1～#10"
     inv.use(bs, 1)                                            # 用掉 1 支 → 剩 9 支、9 個包裝
     assert inv.summary().set_index("name").loc["BS 菌株", "packages"] == "9 支"
 
 
-def test_TC30_整件與分裝的不合理輸入會被拒絕(inv):
+def test_TC30_以個計與容量單位的不合理輸入會被拒絕(inv):
     bs = inv.add_reagent("BS 菌株", "支", 10)
     water = inv.add_reagent("Q水", "mL", 30)
-    with pytest.raises(InventoryError, match="整件入庫"):    # 不會再出現「10 支裝 1 支」
+    with pytest.raises(InventoryError, match="每支就是 1 支"):  # 不會出現「1 支 × 每支 10 支」
         inv.stock_in(bs, 1, 10, "2027-11-27", container="支")
-    with pytest.raises(InventoryError, match="分裝入庫"):    # mL 這類容量單位不能整件入庫
+    with pytest.raises(InventoryError, match="要填每個包裝有多少"):  # mL 這類容量單位一定要填每個有多少
         inv.stock_in_whole(water, 1, "2027-11-27")
     assert inv.bottles_of(bs).empty and inv.bottles_of(water).empty
 
@@ -307,7 +307,7 @@ def test_TC31_入庫輸錯可撤銷後重新入庫且序號沿用(inv):
     assert (res.removed, res.qty, res.first_no, res.last_no, res.total_after) == (5, 105, 11, 15, 100)
     inv.stock_in(water, 5, 20, "2027-11-27", container="管")
     assert list(inv.bottles_of(water).bottle_no[-5:]) == [11, 12, 13, 14, 15]
-    assert inv.summary().iloc[0].package_detail == "每管 10 mL 有 10 管、每管 20 mL 有 5 管"
+    assert inv.summary().iloc[0].package_detail == "10 管 × 每管 10 mL、5 管 × 每管 20 mL"
     assert wrong.log_id not in set(inv.recent_stock_ins().log_id)
     with pytest.raises(InventoryError, match="已經撤銷過"):
         inv.undo_stock_in(wrong.log_id)
@@ -326,11 +326,11 @@ def test_TC32_已有領用的入庫不能撤銷且資料不變(inv, taq):
 
 def test_TC33_單位清單分容量與個數且寫法統一(inv):
     from labstock.inventory import COUNT_CHOICES, MEASURE_CHOICES, can_stock_whole
-    assert not any(can_stock_whole(u) for u in MEASURE_CHOICES)      # 容量／重量：只能分裝
-    assert all(can_stock_whole(u) for u in COUNT_CHOICES)            # 個數：可整件入庫
+    assert not any(can_stock_whole(u) for u in MEASURE_CHOICES)      # 容量／重量：要填每個有多少
+    assert all(can_stock_whole(u) for u in COUNT_CHOICES)            # 個數：可直接以個計
     water = inv.add_reagent("Q水", "ml", 30)                         # 小寫 ml 統一成 mL
     assert inv.get_reagent(water).unit == "mL"
-    plate = inv.add_reagent("96 孔盤", "片", 2)                       # 清單以外的個數單位也可以整件入庫
+    plate = inv.add_reagent("96 孔盤", "片", 2)                       # 清單以外的個數單位也可以直接以個計
     inv.stock_in_whole(plate, 3, "2027-11-27")
     assert inv.summary().set_index("reagent_id").loc[plate].package_detail == "3 片"
     inv.edit_reagent(water, unit="ul")                               # 編輯時也統一（沒有庫存才能改）
@@ -343,4 +343,51 @@ def test_TC34_包裝明細寫清楚每個包裝有多少(inv):
     inv.stock_in(tube, 1, 50, "2027-11-27", container="箱")
     r = inv.summary().set_index("reagent_id").loc[tube]
     assert r.total_text == "125 支"                                  # 3 包 × 25 支 + 1 箱 × 50 支
-    assert r.package_detail == "每包 25 支 有 3 包、每箱 50 支 有 1 箱"  # 不會誤會成總共 25 支
+    assert r.package_detail == "3 包 × 每包 25 支、1 箱 × 每箱 50 支"  # 不會誤會成總共 25 支
+
+
+# ---------- 第五次試用回饋：先寫拿到什麼、再寫換成什麼；全部清空；日期跟著當天 ----------
+def test_TC35_拿到的貨換成小包裝(inv):
+    fbs = inv.add_reagent("FBS", "mL", 50)
+    ids = inv.receive(fbs, "瓶", 1, 500, "2027-11-27", into_container="管", into_n=10, into_each=50)
+    assert len(ids) == 10
+    r = inv.summary().set_index("reagent_id").loc[fbs]
+    assert (r.total_text, r.packages, r.package_detail) == ("500 mL", "10 管", "10 管 × 每管 50 mL")
+    assert inv.history(fbs, 1).iloc[0].note == "拿到 1 瓶 × 每瓶 500 mL，換成 10 管 × 每管 50 mL，序號 #1～#10"
+    assert inv.get_reagent(fbs).container == "瓶"                  # 下次預設帶入「拿到的貨品單位」
+
+
+def test_TC36_沒換完的量留在原包裝且換太多會被拒絕(inv):
+    fbs = inv.add_reagent("FBS", "mL", 50)
+    with pytest.raises(InventoryError, match="比拿到的 500 mL 還多"):
+        inv.receive(fbs, "瓶", 1, 500, "2027-11-27", into_container="管", into_n=11, into_each=50)
+    assert inv.bottles_of(fbs).empty                               # 被拒絕時什麼都沒寫入
+    inv.receive(fbs, "瓶", 1, 500, "2027-11-27", into_container="管", into_n=9, into_each=50)
+    r = inv.summary().set_index("reagent_id").loc[fbs]
+    assert (r.total_text, r.packages) == ("500 mL", "9 管、1 瓶")
+    assert r.package_detail == "1 瓶 × 每瓶 50 mL、9 管 × 每管 50 mL"
+    res = inv.undo_stock_in(inv.recent_stock_ins(1).iloc[0].log_id)  # 撤銷時連剩下的那瓶一起移除
+    assert (res.removed, res.packages, res.qty) == (10, "9 管、1 瓶", 500)
+    assert inv.bottles_of(fbs).empty
+
+
+def test_TC37_全部清空前會備份(inv, taq):
+    from pathlib import Path
+    folder = Path(inv.clear_all("測試"))
+    assert sorted(p.name for p in folder.iterdir()) == ["bottles.csv", "reagents.csv", "usage_log.csv"]
+    assert inv.summary().empty and inv.storage.load("bottles").empty
+    log = inv.storage.load("usage_log")
+    assert list(log.action) == ["全部清空"] and folder.name in log.note.iloc[0]
+    assert inv.add_reagent("Q水", "mL", 30) == "R001"              # 清空後重新從 R001 開始
+
+
+def test_TC38_範例資料的日期平移到今天(tmp_path):
+    from datetime import date
+    from labstock.storage import load_sample
+    base, later = tmp_path / "base", tmp_path / "later"
+    load_sample(base, date(2026, 11, 27))
+    load_sample(later, date(2026, 12, 20))                         # 晚 23 天開啟
+    a = Inventory(Storage(base), today=date(2026, 11, 27))
+    b = Inventory(Storage(later), today=date(2026, 12, 20))
+    assert list(a.expiring().days_left) == list(b.expiring().days_left)  # 到期情況和範例設計的一樣
+    assert b.history(None, 1).iloc[0].time.startswith("2026-12-20")      # 紀錄日期也是當天

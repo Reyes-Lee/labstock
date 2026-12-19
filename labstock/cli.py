@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 import unicodedata
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -12,7 +12,7 @@ import pandas as pd
 from . import __version__
 from .config import BASE_DIR, DEFAULT_DATA_DIR, EXPIRY_WARNING_DAYS, load_email_settings
 from .export import export_bottles, export_report
-from .inventory import (CONTAINERS, COUNT_CHOICES, MEASURE_CHOICES, Inventory, InventoryError, can_stock_whole,
+from .inventory import (CONTAINERS, parse_date, COUNT_CHOICES, MEASURE_CHOICES, Inventory, InventoryError, can_stock_whole,
                         no_range, parse_date)
 from .notifier import Notifier, daily_reminder, low_stock_message, send_alerts
 from .search import SORT_KEYS, plot_stock, search, sort_summary, stats
@@ -187,7 +187,14 @@ class App:
         gc = ask(f"這次拿到的貨品單位（{'／'.join(choices)}；直接 Enter＝{default}）：") or default
         gn = ask(f"這次總共拿到幾{gc}：")
         ge = None if gc == unit else ask(f"每{gc}有多少 {unit}：")
-        exp = ask("效期（YYYY-MM-DD）：")
+        default_exp = (self.inv.today + timedelta(days=365)).isoformat()
+        while True:  # 效期當場檢查，不要等到確認入庫才發現打錯
+            exp = ask(f"效期（YYYY-MM-DD；直接 Enter＝{default_exp}）：") or default_exp
+            try:
+                parse_date(exp)
+                break
+            except InventoryError as e:
+                print(f"  ✘ {e}")
         ic = inn = ie = None
         if gc != unit:
             print("  【② 存放前，要不要換成小包裝？】例如 1 瓶 500 mL 換成 10 管 × 每管 50 mL")

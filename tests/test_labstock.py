@@ -390,4 +390,4 @@ def test_TC38_範例資料的日期平移到今天(tmp_path):
     a = Inventory(Storage(base), today=date(2026, 11, 27))
     b = Inventory(Storage(later), today=date(2026, 12, 20))
     assert list(a.expiring().days_left) == list(b.expiring().days_left)  # 到期情況和範例設計的一樣
-    assert b.history(None, 1).iloc[0].time.startswith("2026-12-20")      # 紀錄日期也是當天
+    assert b.history(None, 1).iloc[0].time.startswith("2026-12-19")      # 範例紀錄是「前一天」做的，不會比今天的操作晚

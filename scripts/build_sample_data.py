@@ -8,7 +8,7 @@
 """
 import shutil
 import sys
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,6 +87,11 @@ def main() -> None:
                     into_container=ic, into_n=inn, into_each=ie)
     for rid, total, user in USAGE:
         consume(inv, rid, total, user)
+    # 範例紀錄的時間固定在「建立日的前一天傍晚」：載入時平移到今天後，仍比當天的示範操作早
+    log = inv.storage.load("usage_log")
+    log["time"] = [(datetime(2026, 11, 26, 17, 0) + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M")
+                   for i in range(len(log))]
+    inv.storage.save("usage_log", log)
     shutil.rmtree(OUT / "backup", ignore_errors=True)
     print(inv.summary()[["reagent_id", "name", "total", "unit", "safety_stock", "flag"]].to_string())
     print(f"\n範例資料已輸出到 {OUT}")

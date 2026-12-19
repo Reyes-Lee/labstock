@@ -197,7 +197,10 @@ if page == "總覽":
     left, right = st.columns([1, 1])
     with left:
         st.subheader("各試劑庫存狀態")
-        st.pyplot(stock_figure(inv), use_container_width=True)
+        if inv.summary().empty:
+            st.info("目前沒有任何品項，請先到「品項管理」新增。")
+        else:
+            st.pyplot(stock_figure(inv), use_container_width=True)
     with right:
         st.subheader("需要注意")
         show_table(low, {"name": "試劑名稱", "total_text": "可用量", "safety_text": "安全量",
@@ -356,7 +359,7 @@ elif page == "入庫":
                 after = package_text(pd.DataFrame({"container": [c for c, _ in packs],
                                                    "initial_qty": [v for _, v in packs], "unit": unit}))[0]
                 st.info(f"將入庫「{r['name']}」：{how}。\n\n"
-                        f"入庫後共 {after}{'' if after == q(total, unit) else f'（合計 {q(total, unit)}）'}，"
+                        f"這次共入庫 {after}{'' if after == q(total, unit) else f'（合計 {q(total, unit)}）'}，"
                         f"序號 {nos}，請在每個包裝貼上對應號碼。")
                 plan = True
             except InventoryError as e:
